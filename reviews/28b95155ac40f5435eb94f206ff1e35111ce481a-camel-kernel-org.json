@@ -1,0 +1,37 @@
+{
+  "thread_id": "28b95155ac40f5435eb94f206ff1e35111ce481a.camel@kernel.org",
+  "subject": "[REGRESSION] nfsd: blocking NFSv4.2 LOCK never woken by CB_NOTIFY_LOCK since 6.12, cross-client waiters stall 30 s",
+  "url": "https://lore.kernel.org/all/28b95155ac40f5435eb94f206ff1e35111ce481a.camel@kernel.org/",
+  "dates": {
+    "2026-12-01": {
+      "report_file": "2026-12-01_ollama_llama3.1-8b.html",
+      "developer": "Jeff Layton",
+      "reviews": [
+        {
+          "author": "Julien Leclerc",
+          "summary": "The reviewer tested the four commits on top of v6.12.118 and confirmed that they fix the issue, reducing the stall time from 30 seconds to around 3 seconds. They also verified that a non-blocking request still fails immediately.\n\nThe reviewer noted that the recent patch (246a90a5109b) fixes a bug introduced by commit 7e64c5bc497c, but it needs to be backported along with three other commits to v6.12.y, and requested compile-testing on the test setup.",
+          "sentiment": "needs_work",
+          "sentiment_signals": [
+            "tested",
+            "verified",
+            "requested changes"
+          ],
+          "has_inline_review": false,
+          "tags_given": [
+            "Tested-by",
+            "Reviewed-by"
+          ],
+          "analysis_source": "llm",
+          "raw_body": "Hi Jeff,\n\nThanks for digging into this so quickly. Your explanation matches\neverything we saw in the traces.\n\nI tested the four commits on top of v6.12.118, resolving the fs.h\nconflict the same way (FOP_ASYNC_LOCK as (1 << 6)), on a separate test\nsetup:\n\n- Server: Debian 13, x86_64, v6.12.118 + the 4 commits, built with the\n  config of the Debian 6.12.118 kernel; export on ext4 with the same\n  options as our production server.\n- Clients: two Debian 13 hosts (Debian 6.12.118), mounted with\n  vers=4.2.\n- Test: client A holds an exclusive flock for 4 s, client B asks for\n  it 1 s later with flock -w 60.\n\nDebian 6.12.118 on the server (unpatched):\n\n  A holds, B waits:   31.32 s, 31.37 s\n  B holds, A waits:   30.64 s\n  A holds, A waits:    3.59 s (same client, control)\n\nv6.12.118 + the 4 commits on the server:\n\n  A holds, B waits:    3.16 s, 3.04 s, 2.98 s, 3.17 s\n  B holds, A waits:    2.99 s, 2.96 s\n  A holds, A waits:    2.98 s, 2.98 s (same client, control)\n\nThe waiter now gets the lock as soon as it is released (the remaining\n~3 s is the holder's sleep). With the nfsd tracepoints enabled, the\nLOCKU is followed by nfsd_cb_notify_lock and nfsd_cb_queue for the\nwaiting client, then nfsd_cb_notify_lock_done. A non-blocking request\n(flock -n) still fails immediately.\n\nTested-by: Julien Leclerc <julien.leclerc@saatchi.fr>\n\nThanks again for the quick backport.\n\n\nJulien Leclerc\nDirecteur technique\nSaatchi&Saatchi\n\n\n\n\n\n________________________________________\nDe : Jeff Layton <jlayton@kernel.org>\nEnvoy : mardi 1 dcembre 2026 15:06\n : Julien Leclerc; linux-nfs@vger.kernel.org\nCc : Chuck Lever; regressions@lists.linux.dev; 1153524@bugs.debian.org\nObjet : Re: [REGRESSION] nfsd: blocking NFSv4.2 LOCK never woken by CB_NOTIFY_LOCK since 6.12, cross-client waiters stall 30 s\n\nExternal to the Groupe / en provenance de l'extrieur du Groupe\n\n\nOn Tue, 2026-12-01 at 09:56 +0000, Julien Leclerc wrote:\n\n---\n\nThanks for the detailed report. The traces pointed straight at the\nproblem.\n\nIn v6.12.y, nfsd4_lock() sets FL_SLEEP on a blocking LOCK from an\nNFSv4.1+ client, then clears it again unless the exported filesystem\nsets EXPORT_OP_ASYNC_LOCK:\n\n        if (!exportfs_lock_op_is_async(sb->s_export_op))\n                flags &= ~FL_SLEEP;\n\nOnly gfs2 and ocfs2 set EXPORT_OP_ASYNC_LOCK. On ext4, every blocking\nLOCK reaches vfs_lock_file() as a plain FL_POSIX request. NFSD does\nnot queue an nfsd4_blocked_lock for it, and posix_lock_inode() does\nnot add a waiter to the conflicting lock. The LOCKU from the other\nclient then has no waiter to wake, so NFSD never sends CB_NOTIFY_LOCK.\n\nv6.1 tested f_op->lock instead. ext4 has no ->lock method, so FL_SLEEP\nstayed set. The check changed in v6.7 with:\n\n  2dd10de8e6bc (\"lockd: introduce safe async lock op\")\n\nBen Coddington's series fixed the check in v6.13. None of it went to\n6.12.y:\n\n  8cf9a01edc21 (\"fs: Introduce FOP_ASYNC_LOCK\")\n  2253ab99f2e9 (\"gfs2/ocfs2: set FOP_ASYNC_LOCK\")\n  7e64c5bc497c (\"NLM/NFSD: Fix lock notifications for async-capable\nfilesystems\")\n\nThe recent patch you noticed is 246a90a5109b (\"nfsd: fix FL_SLEEP\nbeing set unconditionally for all LOCK types\"). It fixes a bug that\n7e64c5bc497c introduced, so it needs to be backported along with the\nother three.\n\nAll four commits apply to v6.12.118 with one trivial conflict in\ninclude/linux/fs.h. v6.12 already defines FOP_UNSIGNED_OFFSET as bit\n5, so FOP_ASYNC_LOCK goes in as (1 << 6), its value in v6.13. I've\nonly compile-tested the result. Could you try it on your test setup?\n\nA Tested-by from you would help the case for taking the series into\n6.12.y.\n\n#regzbot introduced: 2dd10de8e6bc\n--\nJeff Layton <jlayton@kernel.org>\n\n\n\n\n------------------------------------------------------------------------\nDisclaimer The information in this email and any attachments may contain proprietary and confidential information that is intended for the addressee(s) only. If you are not the intended recipient, you are hereby notified that any disclosure, copying, distribution, retention or use of the contents of this information is prohibited. When addressed to our clients or vendors, any information contained in this e-mail or any attachments is subject to the terms and conditions in any governing contract. If you have received this e-mail in error, please immediately contact the sender and delete the e-mail.",
+          "reply_to": "Jeff Layton",
+          "message_date": "2026-12-01",
+          "message_id": "SADPR02MB574770B2C27CA5277D9878958CE84D2@SADPR02MB574770.namprd02.prod.outlook.com",
+          "email": "julien.leclerc@saatchi.fr",
+          "is_maintainer": false
+        }
+      ],
+      "analysis_source": "llm-per-reviewer",
+      "patch_summary": "This patch fixes a regression in the NFSv4.2 LOCK implementation, which caused cross-client waiters to stall for 30 seconds since Linux kernel version 6.12. The issue was due to the FL_SLEEP flag being set unconditionally for all LOCK types, preventing NFSD from sending CB_NOTIFY_LOCK notifications. The patch restores the original behavior of setting FL_SLEEP only when EXPORT_OP_ASYNC_LOCK is set, which is the case for gfs2 and ocfs2 filesystems. This fix requires backporting four commits to version 6.12.118, including a recent patch that fixes a bug introduced by an earlier commit."
+    }
+  }
+}

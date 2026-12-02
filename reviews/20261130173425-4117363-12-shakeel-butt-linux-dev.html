@@ -238,9 +238,90 @@
     <div class="home-link"><a href="../index.html">&larr; Back to reports</a></div>
     <h1>[PATCH v2 11/11] cgroup/freezer: don&#x27;t hold cgroup_mutex for cgroup.freeze</h1>
     <div class="lore-link"><a href="https://lore.kernel.org/all/20261130173425.4117363-12-shakeel.butt@linux.dev/" target="_blank">View on lore.kernel.org &rarr;</a></div>
-    <div class="date-range">Submitted: <strong>2026-11-30</strong><div class="date-range-nav">Active on: <a href="#2026-11-30">2026-11-30</a></div></div>
-    <div class="patch-summary-block"><div class="patch-summary-label">Patch summary</div><div class="patch-summary-text">This patch replaces the use of cgroup_mutex in cgroup.freeze with a new mutex, cgroup_freeze_mutex, to serialize freeze writers. It also uses css_set_lock to protect freeze and e_freeze operations, ensuring that changes to these variables are atomic. The patch further improves the freezer&#x27;s behavior by checking if a cgroup is alive before changing its state, setting task states under css_set_lock, and walking tasks after setting new cgroup states. Additionally, it fixes issues with timestamping and notification of new cgroups during freeze operations.</div></div>
-    <div class="no-reviews">No review comments yet.</div>
+    <div class="date-range">Submitted: <strong>2026-11-30</strong>&nbsp;&nbsp;&middot;&nbsp;&nbsp;Last comment: <strong>2026-12-01</strong><div class="date-range-nav">Active on: <a href="#2026-12-01">2026-12-01</a> &bull; <a href="#2026-11-30">2026-11-30</a></div></div>
+    <div class="patch-summary-block"><div class="patch-summary-label">Patch summary</div><div class="patch-summary-text">This patch replaces the use of cgroup_mutex in the cgroup.freeze function with a new mutex called cgroup_freeze_mutex, which is held by freeze writers to serialize their access. The patch also introduces css_set_lock to protect freeze and e_freeze operations, ensuring that changes to these variables are atomic. Additionally, it checks for the existence of the cgroup before making changes, and sets the state of each task to match its current cgroup under css_set_lock. The patch also addresses issues related to task migration and timestamping during freezes and thaws.</div></div>
+    <div class="thread-tree">
+<div class="thread-node depth-0" id="2026-12-01">
+<div class="review-comment">
+<div class="review-comment-header">
+<span class="review-author">Andrew Morton</span>
+<a class="date-chip" href="../2026-12-01_ollama_llama3.1-8b.html" title="First appeared in report for 2026-12-01">2026-12-01</a>
+<span class="inline-review-badge">Inline Review</span>
+<span class="review-tag-badge">Reviewed-by</span>
+<span class="badge" style="color:#383d41;background:#e2e3e5">Neutral</span>
+<span class="analysis-source-badge" style="color:#004085;background:#cce5ff" title="Analysis source: LLM">LLM</span>
+</div>
+<div class="review-comment-text">The reviewer noted that the second pass in the cgroup.freeze implementation still visits each cgroup, even if it&#x27;s empty, which can lead to unnecessary latency on large trees. They suggested skipping empty branches during the task pass by checking for population and updating the frozen state before moving on.</div>
+<details class="raw-body-toggle">
+<summary>Show original comment</summary>
+<pre class="raw-body-text">From: Andrew Morton &lt;akpm@linux-foundation.org&gt;
+Subject: cgroup/freezer: skip empty branches in the task pass
+Date: Tue, 01 Dec 2026 01:44:33 -0800
+
+The lockless cgroup.freeze implementation walks the subtree once to set
+states and again to visit tasks.  The second pass pins and iterates each
+cgroup even when the whole branch is unpopulated.  In three 64 CPU guest
+trials, 60 straight-line writes over 1,024 empty descendants had a
+median latency of 273 us on v2 versus 193 us before the series.
+
+This fixes Shakeel Butt&#x27;s &quot;cgroup/freezer: don&#x27;t hold cgroup_mutex for
+cgroup.freeze&quot; patch.
+
+An empty branch still needs its CGRP_FROZEN state and trace event updated.
+Do both in the state pass while holding css_set_lock, then skip that branch
+in the task pass.  A fork or migration into it after state propagation
+uses the new CGRP_FREEZE bit; an exiting task will not run in user space.
+The state and trace updates remain in the same order as cgroup_do_freeze().
+
+Link: https://lore.kernel.org/r/20261130173425.4117363-12-shakeel.butt@linux.dev
+Signed-off-by: Andrew Morton &lt;akpm@linux-foundation.org&gt;
+Cc: Tejun Heo &lt;tj@kernel.org&gt;
+Cc: Johannes Weiner &lt;hannes@cmpxchg.org&gt;
+Cc: Michal Koutn &lt;mkoutny@suse.com&gt;
+
+ kernel/cgroup/freezer.c |   16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+--- a/kernel/cgroup/freezer.c~cgroup-freezer-dont-hold-cgroup_mutex-for-cgroupfreeze-fix
++++ a/kernel/cgroup/freezer.c
+@@ -349,6 +349,18 @@ int cgroup_freeze(struct cgroup *cgrp, b
+ 		}
+ 		dsct-&gt;freezer.e_freeze = e_freeze;
+ 		cgroup_set_freeze(dsct, e_freeze);
++		/*
++		 * No task in this subtree needs a signal.  Revisit its frozen
++		 * state here so the task pass can skip the whole empty branch.
++		 * Forks and migrations into it use the new CGRP_FREEZE state.
++		 */
++		if (!cgroup_is_populated(dsct)) {
++			if (e_freeze)
++				TRACE_CGROUP_PATH(freeze, dsct);
++			else
++				TRACE_CGROUP_PATH(unfreeze, dsct);
++			cgroup_update_frozen(dsct);
++		}
+ 		spin_unlock_irq(&amp;css_set_lock);
+ 		applied = true;
+ 	}
+@@ -377,6 +389,10 @@ int cgroup_freeze(struct cgroup *cgrp, b
+ 	 */
+ 	rcu_read_lock();
+ 	css_for_each_descendant_pre(css, &amp;cgrp-&gt;self) {
++		if (!cgroup_is_populated(css-&gt;cgroup)) {
++			css = css_rightmost_descendant(css);
++			continue;
++		}
+ 		if (css != &amp;cgrp-&gt;self &amp;&amp; css-&gt;cgroup-&gt;freezer.freeze) {
+ 			css = css_rightmost_descendant(css);
+ 			continue;
+_</pre>
+</details>
+<div class="reply-to-label">&#8627; replying to Shakeel Butt</div>
+<a href="https://lore.kernel.org/r/20261201095612.936988f85920786ec5b0464f@linux-foundation.org" target="_blank" rel="noopener" class="lore-link">View on lore &#8599;</a>
+<div class="review-comment-signals">Signals: requested changes, performance optimization</div>
+</div>
+</div>
+</div>
 
     <footer>LKML Daily Activity Tracker</footer>
     <script>

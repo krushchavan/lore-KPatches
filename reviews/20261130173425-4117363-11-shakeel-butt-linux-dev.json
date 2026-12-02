@@ -9,6 +9,49 @@
       "reviews": [],
       "analysis_source": "llm-chunked-no-replies",
       "patch_summary": "This patch modifies the cgroup.kill functionality to avoid holding the cgroup_mutex lock while killing tasks in a subtree. Instead, it uses RCU (Read-Copy-Update) to walk the subtree and pin each cgroup while its tasks are killed. This change allows other cgroup operations to proceed concurrently with the kill operation, reducing contention and improving system responsiveness when the system is under stress. The patch also introduces several optimizations, including counting running kills in the top cgroup and skipping empty subtrees, which further improves performance."
+    },
+    "2026-12-01": {
+      "report_file": "2026-12-01_ollama_llama3.1-8b.html",
+      "developer": "Shakeel Butt",
+      "reviews": [
+        {
+          "author": "Andrew Morton",
+          "summary": "The reviewer pointed out that switching a cgroup to threaded mode during an ongoing descendant kill can allow outside threads to enter the subtree while the kill is still active, potentially leading to incorrect behavior. To fix this, the patch checks for active kills in the cgroup and all its descendants under css_set_lock before allowing the switch.",
+          "sentiment": "NEEDS_WORK",
+          "sentiment_signals": [
+            "fixes a potential bug",
+            "requested changes"
+          ],
+          "has_inline_review": true,
+          "tags_given": [
+            "Reviewed-by"
+          ],
+          "raw_body": "From: Andrew Morton <akpm@linux-foundation.org>\nSubject: cgroup: reject a threaded switch during a descendant kill\nDate: Tue, 01 Dec 2026 01:35:32 -0800\n\nA kill of a descendant can outlive its last task.  The ancestor then\nlooks empty, and cgroup_enable_threaded() checks only the ancestor's own\nnr_subtree_kills.  It can switch the ancestor to threaded while the\ndescendant kill is still active.  The switch changes the domain of\nthreaded descendants, allowing threads from outside the killed subtree\nto enter it during the kill.\n\nThis fixes Shakeel Butt's \"cgroup: don't hold cgroup_mutex for cgroup.kill\"\npatch.\n\nCheck the active kill list for the cgroup and all its descendants under\ncss_set_lock.  cgroup_mutex keeps the ancestry stable.  Once the empty\nancestor passes the check, migrations cannot populate it until the\nswitch finishes, and a new kill of an empty subtree returns immediately.\n\nA 64 CPU KASAN/lockdep test held a descendant kill open for one second\nafter its last task exited.  The v2 kernel accepted the ancestor's\ncgroup.type=threaded write during that interval.  With this change the\nwrite returns EBUSY.\n\nLink: https://lore.kernel.org/r/20261130173425.4117363-11-shakeel.butt@linux.dev\nSigned-off-by: Andrew Morton <akpm@linux-foundation.org>\nCc: Tejun Heo <tj@kernel.org>\nCc: Johannes Weiner <hannes@cmpxchg.org>\nCc: Michal Koutn <mkoutny@suse.com>\n\n kernel/cgroup/cgroup.c |   20 +++++++++++++-------\n 1 file changed, 13 insertions(+), 7 deletions(-)\n\n--- a/kernel/cgroup/cgroup.c~cgroup-dont-hold-cgroup_mutex-for-cgroupkill-fix\n+++ a/kernel/cgroup/cgroup.c\n@@ -3865,6 +3865,7 @@ static int cgroup_enable_threaded(struct\n \tstruct cgroup *dom_cgrp = parent->dom_cgrp;\n \tstruct cgroup *dsct;\n \tstruct cgroup_subsys_state *d_css;\n+\tstruct cgroup_kill_ctx *kill;\n \tint ret;\n \n \tlockdep_assert_held(&cgroup_mutex);\n@@ -3889,15 +3890,20 @@ static int cgroup_enable_threaded(struct\n \t\treturn -EOPNOTSUPP;\n \n \t/*\n-\t * cgroup.kill doesn't hold cgroup_mutex.  Threads that join @cgrp\n-\t * after the switch could be killed with their whole process by a kill\n-\t * of @cgrp that is still running, so don't switch during such a kill.\n-\t * No new kill of @cgrp can start until we're done: @cgrp is empty,\n-\t * nothing can enter it while we hold cgroup_mutex, and cgroup_kill()\n-\t * returns right away for an empty subtree.\n+\t * A kill of @cgrp or a descendant may still be running after its last\n+\t * task exits.  Switching now changes threaded descendants' domains and\n+\t * can let outside threads enter a subtree whose kill is still active.\n+\t * No new kill can start after this check: @cgrp is empty, migrations\n+\t * wait for cgroup_mutex, and cgroup_kill() skips empty subtrees.\n \t */\n \tspin_lock_irq(&css_set_lock);\n-\tret = cgrp->nr_subtree_kills ? -EBUSY : 0;\n+\tret = 0;\n+\tlist_for_each_entry(kill, &cgroup_kills, node) {\n+\t\tif (cgroup_is_descendant(kill->cgrp, cgrp)) {\n+\t\t\tret = -EBUSY;\n+\t\t\tbreak;\n+\t\t}\n+\t}\n \tspin_unlock_irq(&css_set_lock);\n \tif (ret)\n \t\treturn ret;\n_",
+          "reply_to": "Shakeel Butt",
+          "message_date": "2026-12-01",
+          "message_id": "20261201095554.faf34ccb08077ff486e74cb9@linux-foundation.org",
+          "analysis_source": "llm"
+        },
+        {
+          "author": "Andrew Morton",
+          "summary": "Andrew Morton noted that cgroup.kill should refuse to proceed if a threaded ancestor is found in the subtree, as it would lead to incorrect behavior where threads outside the target subtree are killed; he suggested checking the CGRP_THREADED flags under css_set_lock before starting the kill",
+          "sentiment": "NEEDS_WORK",
+          "sentiment_signals": [
+            "requested changes"
+          ],
+          "has_inline_review": true,
+          "tags_given": [
+            "Reviewed-by"
+          ],
+          "raw_body": "From: Andrew Morton <akpm@linux-foundation.org>\nSubject: cgroup: refuse cgroup.kill below a threaded ancestor\nDate: Tue, 01 Dec 2026 01:35:32 -0800\n\nA non-threaded cgroup below a threaded ancestor has type \"domain\ninvalid\".  Its threaded descendants can accept a thread from a process\nin the ancestor's domain.  cgroup.kill rejects a threaded target but\naccepts the intermediate domain-invalid cgroup, then sends SIGKILL to\nthe entire process, including threads outside the target subtree.\n\nThis fixes Shakeel Butt's \"cgroup: don't hold cgroup_mutex for cgroup.kill\"\npatch.\n\nCheck the ancestor CGRP_THREADED flags under css_set_lock before starting\nthe kill.  A concurrent switch to threaded is excluded by the active\nkill check in the preceding fix.  Retain ENODEV precedence for a removed\ncgroup and return EOPNOTSUPP for this unsupported kill.\n\nIn a KASAN/lockdep guest, one thread of a two-thread process entered a\nthreaded descendant.  cgroup.kill on the intervening domain-invalid\ncgroup returned success and killed the entire outside process.\n\nLink: https://lore.kernel.org/r/20261130173425.4117363-11-shakeel.butt@linux.dev\nSigned-off-by: Andrew Morton <akpm@linux-foundation.org>\nCc: Tejun Heo <tj@kernel.org>\nCc: Johannes Weiner <hannes@cmpxchg.org>\nCc: Michal Koutn <mkoutny@suse.com>\n\n kernel/cgroup/cgroup.c |    9 ++++++++-\n 1 file changed, 8 insertions(+), 1 deletion(-)\n\n--- a/kernel/cgroup/cgroup.c~cgroup-dont-hold-cgroup_mutex-for-cgroupkill-fix-2\n+++ a/kernel/cgroup/cgroup.c\n@@ -4512,13 +4512,20 @@ static int cgroup_kill(struct cgroup *cg\n {\n \tstruct cgroup_kill_ctx kill = { .cgrp = cgrp };\n \tstruct cgroup_subsys_state *css;\n-\tint ret = 0;\n+\tint i, ret = 0;\n \n \tspin_lock_irq(&css_set_lock);\n \tif (cgroup_is_dead(cgrp))\n \t\tret = -ENODEV;\n \telse if (test_bit(CGRP_THREADED, &cgrp->flags))\n \t\tret = -EOPNOTSUPP;\n+\telse\n+\t\tfor (i = cgrp->level - 1; i > 0; i--)\n+\t\t\tif (test_bit(CGRP_THREADED,\n+\t\t\t\t     &cgrp->ancestors[i]->flags)) {\n+\t\t\t\tret = -EOPNOTSUPP;\n+\t\t\t\tbreak;\n+\t\t\t}\n \t/* an empty subtree has nothing to kill, see above */\n \tif (ret || !cgroup_is_populated(cgrp)) {\n \t\tspin_unlock_irq(&css_set_lock);\n_",
+          "reply_to": "Shakeel Butt",
+          "message_date": "2026-12-01",
+          "message_id": "20261201095604.e92178b7ac07f0096794db78@linux-foundation.org",
+          "analysis_source": "llm"
+        }
+      ],
+      "analysis_source": "llm-per-reviewer",
+      "patch_summary": "This patch modifies the cgroup.kill function to not hold the cgroup_mutex lock while killing tasks in a subtree. Instead, it uses RCU (Read-Copy Update) to walk the subtree and pin each cgroup while its tasks are killed. This change allows other cgroup operations to proceed concurrently with the kill operation, reducing contention and improving system responsiveness when the system is under stress. The patch also introduces several new features, including counting running kills in the top cgroup, skipping empty subtrees, and handling pid namespace initialization correctly."
     }
   }
 }

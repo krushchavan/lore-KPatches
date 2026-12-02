@@ -238,9 +238,176 @@
     <div class="home-link"><a href="../index.html">&larr; Back to reports</a></div>
     <h1>[PATCH v2 10/11] cgroup: don&#x27;t hold cgroup_mutex for cgroup.kill</h1>
     <div class="lore-link"><a href="https://lore.kernel.org/all/20261130173425.4117363-11-shakeel.butt@linux.dev/" target="_blank">View on lore.kernel.org &rarr;</a></div>
-    <div class="date-range">Submitted: <strong>2026-11-30</strong><div class="date-range-nav">Active on: <a href="#2026-11-30">2026-11-30</a></div></div>
-    <div class="patch-summary-block"><div class="patch-summary-label">Patch summary</div><div class="patch-summary-text">This patch modifies the cgroup.kill functionality to avoid holding the cgroup_mutex lock while killing tasks in a subtree. Instead, it uses RCU (Read-Copy-Update) to walk the subtree and pin each cgroup while its tasks are killed. This change allows other cgroup operations to proceed concurrently with the kill operation, reducing contention and improving system responsiveness when the system is under stress. The patch also introduces several optimizations, including counting running kills in the top cgroup and skipping empty subtrees, which further improves performance.</div></div>
-    <div class="no-reviews">No review comments yet.</div>
+    <div class="date-range">Submitted: <strong>2026-11-30</strong>&nbsp;&nbsp;&middot;&nbsp;&nbsp;Last comment: <strong>2026-12-01</strong><div class="date-range-nav">Active on: <a href="#2026-12-01">2026-12-01</a> &bull; <a href="#2026-11-30">2026-11-30</a></div></div>
+    <div class="patch-summary-block"><div class="patch-summary-label">Patch summary</div><div class="patch-summary-text">This patch modifies the cgroup.kill function to not hold the cgroup_mutex lock while killing tasks in a subtree. Instead, it uses RCU (Read-Copy Update) to walk the subtree and pin each cgroup while its tasks are killed. This change allows other cgroup operations to proceed concurrently with the kill operation, reducing contention and improving system responsiveness when the system is under stress. The patch also introduces several new features, including counting running kills in the top cgroup, skipping empty subtrees, and handling pid namespace initialization correctly.</div></div>
+    <div class="thread-tree">
+<div class="thread-node depth-0" id="2026-12-01">
+<div class="review-comment">
+<div class="review-comment-header">
+<span class="review-author">Andrew Morton</span>
+<a class="date-chip" href="../2026-12-01_ollama_llama3.1-8b.html" title="First appeared in report for 2026-12-01">2026-12-01</a>
+<span class="inline-review-badge">Inline Review</span>
+<span class="review-tag-badge">Reviewed-by</span>
+<span class="badge" style="color:#383d41;background:#e2e3e5">Neutral</span>
+<span class="analysis-source-badge" style="color:#004085;background:#cce5ff" title="Analysis source: LLM">LLM</span>
+</div>
+<div class="review-comment-text">The reviewer pointed out that switching a cgroup to threaded mode during an ongoing descendant kill can allow outside threads to enter the subtree while the kill is still active, potentially leading to incorrect behavior. To fix this, the patch checks for active kills in the cgroup and all its descendants under css_set_lock before allowing the switch.</div>
+<details class="raw-body-toggle">
+<summary>Show original comment</summary>
+<pre class="raw-body-text">From: Andrew Morton &lt;akpm@linux-foundation.org&gt;
+Subject: cgroup: reject a threaded switch during a descendant kill
+Date: Tue, 01 Dec 2026 01:35:32 -0800
+
+A kill of a descendant can outlive its last task.  The ancestor then
+looks empty, and cgroup_enable_threaded() checks only the ancestor&#x27;s own
+nr_subtree_kills.  It can switch the ancestor to threaded while the
+descendant kill is still active.  The switch changes the domain of
+threaded descendants, allowing threads from outside the killed subtree
+to enter it during the kill.
+
+This fixes Shakeel Butt&#x27;s &quot;cgroup: don&#x27;t hold cgroup_mutex for cgroup.kill&quot;
+patch.
+
+Check the active kill list for the cgroup and all its descendants under
+css_set_lock.  cgroup_mutex keeps the ancestry stable.  Once the empty
+ancestor passes the check, migrations cannot populate it until the
+switch finishes, and a new kill of an empty subtree returns immediately.
+
+A 64 CPU KASAN/lockdep test held a descendant kill open for one second
+after its last task exited.  The v2 kernel accepted the ancestor&#x27;s
+cgroup.type=threaded write during that interval.  With this change the
+write returns EBUSY.
+
+Link: https://lore.kernel.org/r/20261130173425.4117363-11-shakeel.butt@linux.dev
+Signed-off-by: Andrew Morton &lt;akpm@linux-foundation.org&gt;
+Cc: Tejun Heo &lt;tj@kernel.org&gt;
+Cc: Johannes Weiner &lt;hannes@cmpxchg.org&gt;
+Cc: Michal Koutn &lt;mkoutny@suse.com&gt;
+
+ kernel/cgroup/cgroup.c |   20 +++++++++++++-------
+ 1 file changed, 13 insertions(+), 7 deletions(-)
+
+--- a/kernel/cgroup/cgroup.c~cgroup-dont-hold-cgroup_mutex-for-cgroupkill-fix
++++ a/kernel/cgroup/cgroup.c
+@@ -3865,6 +3865,7 @@ static int cgroup_enable_threaded(struct
+ 	struct cgroup *dom_cgrp = parent-&gt;dom_cgrp;
+ 	struct cgroup *dsct;
+ 	struct cgroup_subsys_state *d_css;
++	struct cgroup_kill_ctx *kill;
+ 	int ret;
+ 
+ 	lockdep_assert_held(&amp;cgroup_mutex);
+@@ -3889,15 +3890,20 @@ static int cgroup_enable_threaded(struct
+ 		return -EOPNOTSUPP;
+ 
+ 	/*
+-	 * cgroup.kill doesn&#x27;t hold cgroup_mutex.  Threads that join @cgrp
+-	 * after the switch could be killed with their whole process by a kill
+-	 * of @cgrp that is still running, so don&#x27;t switch during such a kill.
+-	 * No new kill of @cgrp can start until we&#x27;re done: @cgrp is empty,
+-	 * nothing can enter it while we hold cgroup_mutex, and cgroup_kill()
+-	 * returns right away for an empty subtree.
++	 * A kill of @cgrp or a descendant may still be running after its last
++	 * task exits.  Switching now changes threaded descendants&#x27; domains and
++	 * can let outside threads enter a subtree whose kill is still active.
++	 * No new kill can start after this check: @cgrp is empty, migrations
++	 * wait for cgroup_mutex, and cgroup_kill() skips empty subtrees.
+ 	 */
+ 	spin_lock_irq(&amp;css_set_lock);
+-	ret = cgrp-&gt;nr_subtree_kills ? -EBUSY : 0;
++	ret = 0;
++	list_for_each_entry(kill, &amp;cgroup_kills, node) {
++		if (cgroup_is_descendant(kill-&gt;cgrp, cgrp)) {
++			ret = -EBUSY;
++			break;
++		}
++	}
+ 	spin_unlock_irq(&amp;css_set_lock);
+ 	if (ret)
+ 		return ret;
+_</pre>
+</details>
+<div class="reply-to-label">&#8627; replying to Shakeel Butt</div>
+<a href="https://lore.kernel.org/r/20261201095554.faf34ccb08077ff486e74cb9@linux-foundation.org" target="_blank" rel="noopener" class="lore-link">View on lore &#8599;</a>
+<div class="review-comment-signals">Signals: fixes a potential bug, requested changes</div>
+</div>
+</div>
+<div class="thread-node depth-0">
+<div class="review-comment">
+<div class="review-comment-header">
+<span class="review-author">Andrew Morton</span>
+<a class="date-chip" href="../2026-12-01_ollama_llama3.1-8b.html" title="First appeared in report for 2026-12-01">2026-12-01</a>
+<span class="inline-review-badge">Inline Review</span>
+<span class="review-tag-badge">Reviewed-by</span>
+<span class="badge" style="color:#383d41;background:#e2e3e5">Neutral</span>
+<span class="analysis-source-badge" style="color:#004085;background:#cce5ff" title="Analysis source: LLM">LLM</span>
+</div>
+<div class="review-comment-text">Andrew Morton noted that cgroup.kill should refuse to proceed if a threaded ancestor is found in the subtree, as it would lead to incorrect behavior where threads outside the target subtree are killed; he suggested checking the CGRP_THREADED flags under css_set_lock before starting the kill</div>
+<details class="raw-body-toggle">
+<summary>Show original comment</summary>
+<pre class="raw-body-text">From: Andrew Morton &lt;akpm@linux-foundation.org&gt;
+Subject: cgroup: refuse cgroup.kill below a threaded ancestor
+Date: Tue, 01 Dec 2026 01:35:32 -0800
+
+A non-threaded cgroup below a threaded ancestor has type &quot;domain
+invalid&quot;.  Its threaded descendants can accept a thread from a process
+in the ancestor&#x27;s domain.  cgroup.kill rejects a threaded target but
+accepts the intermediate domain-invalid cgroup, then sends SIGKILL to
+the entire process, including threads outside the target subtree.
+
+This fixes Shakeel Butt&#x27;s &quot;cgroup: don&#x27;t hold cgroup_mutex for cgroup.kill&quot;
+patch.
+
+Check the ancestor CGRP_THREADED flags under css_set_lock before starting
+the kill.  A concurrent switch to threaded is excluded by the active
+kill check in the preceding fix.  Retain ENODEV precedence for a removed
+cgroup and return EOPNOTSUPP for this unsupported kill.
+
+In a KASAN/lockdep guest, one thread of a two-thread process entered a
+threaded descendant.  cgroup.kill on the intervening domain-invalid
+cgroup returned success and killed the entire outside process.
+
+Link: https://lore.kernel.org/r/20261130173425.4117363-11-shakeel.butt@linux.dev
+Signed-off-by: Andrew Morton &lt;akpm@linux-foundation.org&gt;
+Cc: Tejun Heo &lt;tj@kernel.org&gt;
+Cc: Johannes Weiner &lt;hannes@cmpxchg.org&gt;
+Cc: Michal Koutn &lt;mkoutny@suse.com&gt;
+
+ kernel/cgroup/cgroup.c |    9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+--- a/kernel/cgroup/cgroup.c~cgroup-dont-hold-cgroup_mutex-for-cgroupkill-fix-2
++++ a/kernel/cgroup/cgroup.c
+@@ -4512,13 +4512,20 @@ static int cgroup_kill(struct cgroup *cg
+ {
+ 	struct cgroup_kill_ctx kill = { .cgrp = cgrp };
+ 	struct cgroup_subsys_state *css;
+-	int ret = 0;
++	int i, ret = 0;
+ 
+ 	spin_lock_irq(&amp;css_set_lock);
+ 	if (cgroup_is_dead(cgrp))
+ 		ret = -ENODEV;
+ 	else if (test_bit(CGRP_THREADED, &amp;cgrp-&gt;flags))
+ 		ret = -EOPNOTSUPP;
++	else
++		for (i = cgrp-&gt;level - 1; i &gt; 0; i--)
++			if (test_bit(CGRP_THREADED,
++				     &amp;cgrp-&gt;ancestors[i]-&gt;flags)) {
++				ret = -EOPNOTSUPP;
++				break;
++			}
+ 	/* an empty subtree has nothing to kill, see above */
+ 	if (ret || !cgroup_is_populated(cgrp)) {
+ 		spin_unlock_irq(&amp;css_set_lock);
+_</pre>
+</details>
+<div class="reply-to-label">&#8627; replying to Shakeel Butt</div>
+<a href="https://lore.kernel.org/r/20261201095604.e92178b7ac07f0096794db78@linux-foundation.org" target="_blank" rel="noopener" class="lore-link">View on lore &#8599;</a>
+<div class="review-comment-signals">Signals: requested changes</div>
+</div>
+</div>
+</div>
 
     <footer>LKML Daily Activity Tracker</footer>
     <script>
