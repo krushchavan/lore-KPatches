@@ -238,9 +238,338 @@
     <div class="home-link"><a href="../index.html">&larr; Back to reports</a></div>
     <h1>[PATCH v2] KVM: arm64: Size the stage-2 memcache from kvm_mmu_cache_min_pages()</h1>
     <div class="lore-link"><a href="https://lore.kernel.org/all/20261130143039.867874-1-usama.arif@linux.dev/" target="_blank">View on lore.kernel.org &rarr;</a></div>
-    <div class="date-range">Submitted: <strong>2026-11-30</strong>&nbsp;&nbsp;&middot;&nbsp;&nbsp;Last comment: <strong>2026-12-01</strong><div class="date-range-nav">Active on: <a href="#2026-12-01">2026-12-01</a> &bull; <a href="#2026-11-30">2026-11-30</a></div></div>
-    <div class="patch-summary-block"><div class="patch-summary-label">Patch summary</div><div class="patch-summary-text">This patch optimizes the size of stage-2 memory caches in KVM on arm64 by dynamically sizing them based on the largest number of pages required by any VM&#x27;s stage-2 tables. This reduces memory waste and improves performance by reducing the frequency of memcache refills, which can be a bottleneck for certain workloads.</div></div>
+    <div class="date-range">Submitted: <strong>2026-11-30</strong>&nbsp;&nbsp;&middot;&nbsp;&nbsp;Last comment: <strong>2026-12-02</strong><div class="date-range-nav">Active on: <a href="#2026-12-02">2026-12-02</a> &bull; <a href="#2026-12-01">2026-12-01</a> &bull; <a href="#2026-11-30">2026-11-30</a></div></div>
+    <div class="patch-summary-block"><div class="patch-summary-label">Patch summary</div><div class="patch-summary-text">Usama Arif&#x27;s patch aims to size the stage-2 memcache from kvm_mmu_cache_min_pages() for KVM on arm64, but lacks performance numbers from NV tests.</div></div>
     <div class="thread-tree">
+<div class="thread-node depth-0" id="2026-11-30">
+<div class="review-comment">
+<div class="review-comment-header">
+<span class="review-author">Leonardo Bras</span>
+<a class="date-chip" href="../2026-11-30_ollama_llama3.1-8b.html" title="First appeared in report for 2026-11-30">2026-11-30</a>
+<span class="inline-review-badge">Inline Review</span>
+<span class="review-tag-badge">Reviewed-by</span>
+<span class="badge" style="color:#856404;background:#fff3cd">Needs Work</span>
+<span class="analysis-source-badge" style="color:#004085;background:#cce5ff" title="Analysis source: LLM">LLM</span>
+</div>
+<div class="review-comment-text">Reviewer Leonardo Bras questioned the choice of a multiplier of 2 for sizing the stage-2 memcache, suggesting that performance numbers be provided for 1, 2, and 4+ worst-case block split maps to justify this decision. Additionally, he suggested using the existing calculation of kvm_mmu_cache_min_pages() instead of adding a new struct member.</div>
+<details class="raw-body-toggle">
+<summary>Show original comment</summary>
+<pre class="raw-body-text">On Mon, Nov 30, 2026 at 06:30:39AM -0800, Usama Arif wrote:
+&gt; When fewer than kvm_mmu_cache_min_pages() pages are left, a stage-2
+&gt; fault that may need new tables refills the vCPU&#x27;s memcache to
+&gt; KVM_ARCH_NR_OBJS_PER_MEMORY_CACHE, 40 on arm64. A map allocates at most
+&gt; one table per level below the preallocated root, which is
+&gt; kvm_mmu_cache_min_pages() and at most 3 pages. Only vCPU destruction
+&gt; frees the memcache, so whatever a refill leaves unused stays allocated:
+&gt; up to 2.5 MiB per vCPU with 64 KiB pages. On a 64 KiB host running 101
+&gt; VMs with 4 vCPUs and 1 GiB each, the memcaches held 986 MiB, against
+&gt; 25 MiB of stage-2 tables in use.
+&gt; 
+&gt; Size the memcache at twice the largest kvm_mmu_cache_min_pages() of the
+&gt; VM&#x27;s stage-2s instead,
+
+Why 2? New heuristic to replace the current one? :P
+
+But really, do you have any performance numbers for 1, 2 and 4+ worst-case 
+block split maps? That would be good to have as a reason for picking a 
+multiplier.
+
+&gt; so that each refill covers at least two
+&gt; worst-case maps. With NV, the vCPU&#x27;s memcache also feeds the shadow
+&gt; stage-2s, and a memcache&#x27;s capacity can&#x27;t change once used, so record
+&gt; the largest value as each stage-2 is initialised. The VM&#x27;s stage-2 is
+&gt; set up at VM creation and the first shadow stage-2s by the first
+&gt; KVM_ARM_VCPU_INIT, before any vCPU can fault, and later shadow stage-2s
+&gt; have the same size. kvm_phys_addr_ioremap()&#x27;s temporary memcache uses
+&gt; the same capacity, so arm64 no longer uses the value of
+&gt; KVM_ARCH_NR_OBJS_PER_MEMORY_CACHE.
+&gt; 
+&gt; With a 48-bit IPA, the capacity is 4 pages with 16 KiB and 64 KiB pages
+&gt; and 6 with 4 KiB pages; with the default 40-bit IPA, 2 and 4. On the
+&gt; host above and on a production host also running 101 VMs with 4 vCPUs
+&gt; each, both with 64 KiB pages and 48-bit IPA VMs:
+&gt; 
+&gt;                      memcaches                saved
+&gt;                      before      after
+&gt;   host above         986 MiB     81 MiB       905 MiB
+&gt;   production host    869 MiB     &lt;= 101 MiB   &gt;= 768 MiB
+&gt; 
+&gt; A memcache now refills at most once every two tables, as a capacity of
+&gt; 4 does with 4 KiB pages and a 48-bit IPA. Measured that way, per fault
+&gt; for the median vCPU, one VM at a time:	
+&gt; 
+&gt;                                         40           4
+&gt;   2M blocks split under dirty logging   4.9-5.1 us   4.9-5.0 us
+&gt;   1G block split, then refaulted        2.7-2.8 us   2.8 us
+&gt;   every fault allocating a table        4.0-4.1 us   3.7-4.1 us
+&gt; 
+
+Would be nice to have numbers for 16k and 64k as well, as longer tables 
+may just in case longer tables have different impact. If you run them, 
+please share the numbers for the whole operation, instead of a per-fault 
+version, as well as which code you used to test this, so people can 
+reproduce if they want. 
+
+&gt; Suggested-by: Marc Zyngier &lt;maz@kernel.org&gt;
+&gt; Signed-off-by: Usama Arif &lt;usama.arif@linux.dev&gt;
+&gt; ---
+&gt;  arch/arm64/include/asm/kvm_host.h |  2 ++
+&gt;  arch/arm64/kvm/mmu.c              | 19 +++++++++++++++----
+&gt;  2 files changed, 17 insertions(+), 4 deletions(-)
+&gt; 
+&gt; diff --git a/arch/arm64/include/asm/kvm_host.h b/arch/arm64/include/asm/kvm_host.h
+&gt; index 97332ffcb1300e..e96c6208686240 100644
+&gt; --- a/arch/arm64/include/asm/kvm_host.h
+&gt; +++ b/arch/arm64/include/asm/kvm_host.h
+&gt; @@ -413,6 +413,8 @@ enum kvm_arm_vm_flavor {
+&gt;  
+&gt;  struct kvm_arch {
+&gt;  	struct kvm_s2_mmu mmu;
+&gt; +	/* Capacity of the vCPU stage-2 memcaches */
+&gt; +	int mmu_page_cache_capacity;
+
+Why add a new struct member here, if you could instead use your 
+(MULTIPLIER * kvm_mmu_cache_min_pages(mmu) when you need it?
+
+You are already calculating kvm_mmu_cache_min_pages() anyway, so it&#x27;s just 
+one extra operation, see below...
+
+&gt;  	const struct kvm_vm_s2_ops *vm_s2_ops;
+&gt;  
+&gt;  	enum kvm_arm_vm_flavor vm_flavor;
+&gt; diff --git a/arch/arm64/kvm/mmu.c b/arch/arm64/kvm/mmu.c
+&gt; index 042dc53267cb36..cd0605cce45d2a 100644
+&gt; --- a/arch/arm64/kvm/mmu.c
+&gt; +++ b/arch/arm64/kvm/mmu.c
+&gt; @@ -1045,7 +1045,7 @@ static void kvm_stage2_destroy(struct kvm_pgtable *pgt)
+&gt;   */
+&gt;  int kvm_init_stage2_mmu(struct kvm *kvm, struct kvm_s2_mmu *mmu, unsigned long type)
+&gt;  {
+&gt; -	int cpu, err;
+&gt; +	int cpu, err, capacity;
+&gt;  	struct kvm_pgtable *pgt;
+&gt;  
+&gt;  	/* Initialize the VM ops for the VM instance for the first time */
+&gt; @@ -1086,6 +1086,15 @@ int kvm_init_stage2_mmu(struct kvm *kvm, struct kvm_s2_mmu *mmu, unsigned long t
+&gt;  		goto out_free_pgtable;
+&gt;  
+&gt;  	mmu-&gt;pgt = pgt;
+&gt; +
+&gt; +	/*
+&gt; +	 * The vCPU memcaches serve all of the VM&#x27;s stage-2s and can&#x27;t be
+&gt; +	 * resized once used, so make them cover two maps on the deepest one.
+&gt; +	 */
+&gt; +	capacity = 2 * kvm_mmu_cache_min_pages(mmu);
+&gt; +	if (capacity &gt; kvm-&gt;arch.mmu_page_cache_capacity)
+&gt; +		kvm-&gt;arch.mmu_page_cache_capacity = capacity;
+&gt; +
+
+This would not be needed
+
+&gt;  	if (is_protected_kvm_enabled())
+&gt;  		return 0;
+&gt;  
+&gt; @@ -1317,8 +1326,9 @@ int kvm_phys_addr_ioremap(struct kvm *kvm, phys_addr_t guest_ipa,
+&gt;  	guest_ipa &amp;= PAGE_MASK;
+&gt;  
+&gt;  	for (addr = guest_ipa; addr &lt; guest_ipa + size; addr += PAGE_SIZE) {
+&gt; -		ret = kvm_mmu_topup_memory_cache(&amp;cache,
+&gt; -						 kvm_mmu_cache_min_pages(mmu));
+&gt; +		ret = __kvm_mmu_topup_memory_cache(&amp;cache,
+&gt; +						   kvm-&gt;arch.mmu_page_cache_capacity,
+&gt; +						   kvm_mmu_cache_min_pages(mmu));
+
+This neither
+
+&gt;  		if (ret)
+&gt;  			break;
+&gt;  
+&gt; @@ -1669,10 +1679,11 @@ static void *get_mmu_memcache(struct kvm_vcpu *vcpu)
+&gt;  
+&gt;  static int topup_mmu_memcache(struct kvm_s2_mmu *mmu, void *memcache)
+&gt;  {
+&gt; +	int capacity = kvm_s2_mmu_to_kvm(mmu)-&gt;arch.mmu_page_cache_capacity;
+
+You could have, instead:
+
+  	int min_pages = kvm_mmu_cache_min_pages(mmu);
++	int capacity = MULTIPLIER * min_pages;
+
+Which would even make it more clear to the reader that you are using a 
+multiple instead.
+
+&gt;  
+&gt;  	if (!is_protected_kvm_enabled())
+&gt; -		return kvm_mmu_topup_memory_cache(memcache, min_pages);
+&gt; +		return __kvm_mmu_topup_memory_cache(memcache, capacity, min_pages);
+&gt;  
+&gt;  	return topup_hyp_memcache(memcache, min_pages);
+
+
+It could even be an one-line change if you want :)
+
+Thanks!
+Leo
+
+---
+
+On Mon, Nov 30, 2026 at 05:31:19PM +0000, Usama Arif wrote:
+&gt; 
+&gt; 
+&gt; On 30/11/2026 07:26, Leonardo Bras wrote:
+&gt; &gt; On Mon, Nov 30, 2026 at 06:30:39AM -0800, Usama Arif wrote:
+&gt; &gt;&gt; When fewer than kvm_mmu_cache_min_pages() pages are left, a stage-2
+&gt; &gt;&gt; fault that may need new tables refills the vCPU&#x27;s memcache to
+&gt; &gt;&gt; KVM_ARCH_NR_OBJS_PER_MEMORY_CACHE, 40 on arm64. A map allocates at most
+&gt; &gt;&gt; one table per level below the preallocated root, which is
+&gt; &gt;&gt; kvm_mmu_cache_min_pages() and at most 3 pages. Only vCPU destruction
+&gt; &gt;&gt; frees the memcache, so whatever a refill leaves unused stays allocated:
+&gt; &gt;&gt; up to 2.5 MiB per vCPU with 64 KiB pages. On a 64 KiB host running 101
+&gt; &gt;&gt; VMs with 4 vCPUs and 1 GiB each, the memcaches held 986 MiB, against
+&gt; &gt;&gt; 25 MiB of stage-2 tables in use.
+&gt; &gt;&gt;
+&gt; &gt;&gt; Size the memcache at twice the largest kvm_mmu_cache_min_pages() of the
+&gt; &gt;&gt; VM&#x27;s stage-2s instead,
+&gt; &gt; 
+&gt; &gt; Why 2? New heuristic to replace the current one? :P
+&gt; &gt; 
+&gt; &gt; But really, do you have any performance numbers for 1, 2 and 4+ worst-case 
+&gt; &gt; block split maps? That would be good to have as a reason for picking a 
+&gt; &gt; multiplier.
+&gt; &gt; 
+&gt; 
+&gt; 2 is the smallest multiple that does what Marc asked for on v1, a
+&gt; capacity that covers more than one mapping per top-up [1].
+&gt; 
+&gt; I put numbers in the commit message below and in [2] for using 
+&gt; a fixed value of 40 vs 2 x kvm_mmu_cache_min_pages() and didnt see a
+&gt; regression so didnt see a reason to test other multipliers, as that would
+&gt; just be wasting memory without any performance benefits?
+
+You tested for 2x, I asked if you also tested 1x, 2x, 4x, and so on.
+
+I am not 100% sure Marc asked for a multiple like that, but even if it was, 
+he seems to be worried about performance on block splitting and re-faulting 
+(as you tested). Having 1x, 2x and 4x at least would help us better 
+understand the kind of impact that would have.
+
+&gt; 
+&gt; &gt;&gt; so that each refill covers at least two
+&gt; &gt;&gt; worst-case maps. With NV, the vCPU&#x27;s memcache also feeds the shadow
+&gt; &gt;&gt; stage-2s, and a memcache&#x27;s capacity can&#x27;t change once used, so record
+&gt; &gt;&gt; the largest value as each stage-2 is initialised. The VM&#x27;s stage-2 is
+&gt; &gt;&gt; set up at VM creation and the first shadow stage-2s by the first
+&gt; &gt;&gt; KVM_ARM_VCPU_INIT, before any vCPU can fault, and later shadow stage-2s
+&gt; &gt;&gt; have the same size. kvm_phys_addr_ioremap()&#x27;s temporary memcache uses
+&gt; &gt;&gt; the same capacity, so arm64 no longer uses the value of
+&gt; &gt;&gt; KVM_ARCH_NR_OBJS_PER_MEMORY_CACHE.
+&gt; &gt;&gt;
+&gt; &gt;&gt; With a 48-bit IPA, the capacity is 4 pages with 16 KiB and 64 KiB pages
+&gt; &gt;&gt; and 6 with 4 KiB pages; with the default 40-bit IPA, 2 and 4. On the
+&gt; &gt;&gt; host above and on a production host also running 101 VMs with 4 vCPUs
+&gt; &gt;&gt; each, both with 64 KiB pages and 48-bit IPA VMs:
+&gt; &gt;&gt;
+&gt; &gt;&gt;                      memcaches                saved
+&gt; &gt;&gt;                      before      after
+&gt; &gt;&gt;   host above         986 MiB     81 MiB       905 MiB
+&gt; &gt;&gt;   production host    869 MiB     &lt;= 101 MiB   &gt;= 768 MiB
+&gt; &gt;&gt;
+&gt; &gt;&gt; A memcache now refills at most once every two tables, as a capacity of
+&gt; &gt;&gt; 4 does with 4 KiB pages and a 48-bit IPA. Measured that way, per fault
+&gt; &gt;&gt; for the median vCPU, one VM at a time:	
+&gt; &gt;&gt;
+&gt; &gt;&gt;                                         40           4
+&gt; &gt;&gt;   2M blocks split under dirty logging   4.9-5.1 us   4.9-5.0 us
+&gt; &gt;&gt;   1G block split, then refaulted        2.7-2.8 us   2.8 us
+&gt; &gt;&gt;   every fault allocating a table        4.0-4.1 us   3.7-4.1 us
+&gt; &gt;&gt;
+&gt; &gt; 
+&gt; &gt; Would be nice to have numbers for 16k and 64k as well, as longer tables 
+&gt; &gt; may just in case longer tables have different impact. If you run them, 
+&gt; &gt; please share the numbers for the whole operation, instead of a per-fault 
+&gt; &gt; version, as well as which code you used to test this, so people can 
+&gt; &gt; reproduce if they want. 
+&gt; &gt; 
+&gt; 
+&gt; I tested above with 4K, 16K and 64K base pages and the numbers are
+&gt; similar, i.e. no regression found.
+&gt; 
+&gt; Full disclosure, the benchmark was generated by LLM and I didn&#x27;t
+&gt; want to put LLM crap in reply, but I can share the raw results and
+&gt; benchmark if you would like.
+
+I think it&#x27;s now even more important that we see the tests, as the 
+LLM-generated one could be measuring stuff wrong.
+
+Also, the results are important, mainly if they are composed with the 
+multiplier in the previous comment.  
+
+&gt; 
+&gt; &gt;&gt; Suggested-by: Marc Zyngier &lt;maz@kernel.org&gt;
+&gt; &gt;&gt; Signed-off-by: Usama Arif &lt;usama.arif@linux.dev&gt;
+&gt; &gt;&gt; ---
+&gt; &gt;&gt;  arch/arm64/include/asm/kvm_host.h |  2 ++
+&gt; &gt;&gt;  arch/arm64/kvm/mmu.c              | 19 +++++++++++++++----
+&gt; &gt;&gt;  2 files changed, 17 insertions(+), 4 deletions(-)
+&gt; &gt;&gt;
+&gt; &gt;&gt; diff --git a/arch/arm64/include/asm/kvm_host.h b/arch/arm64/include/asm/kvm_host.h
+&gt; &gt;&gt; index 97332ffcb1300e..e96c6208686240 100644
+&gt; &gt;&gt; --- a/arch/arm64/include/asm/kvm_host.h
+&gt; &gt;&gt; +++ b/arch/arm64/include/asm/kvm_host.h
+&gt; &gt;&gt; @@ -413,6 +413,8 @@ enum kvm_arm_vm_flavor {
+&gt; &gt;&gt;  
+&gt; &gt;&gt;  struct kvm_arch {
+&gt; &gt;&gt;  	struct kvm_s2_mmu mmu;
+&gt; &gt;&gt; +	/* Capacity of the vCPU stage-2 memcaches */
+&gt; &gt;&gt; +	int mmu_page_cache_capacity;
+&gt; &gt; 
+&gt; &gt; Why add a new struct member here, if you could instead use your 
+&gt; &gt; (MULTIPLIER * kvm_mmu_cache_min_pages(mmu) when you need it?
+&gt; &gt; 
+&gt; &gt; You are already calculating kvm_mmu_cache_min_pages() anyway, so it&#x27;s just 
+&gt; &gt; one extra operation, see below...
+&gt; 
+&gt; Because a memcache has to be topped up with the same capacity every
+&gt; time, and with NV the vCPU&#x27;s memcache is topped up for more than one
+&gt; stage-2.
+
+Ah, I see, the cache is the same based on a vcpu, and the S2_mmu depend on 
+it being either the canonical mmu or a nested one. I had previously misread 
+and thought that you were saving the capacity at the s2_mmu instead of 
+kvm_arch.
+
+I still think there is a better way of doing this, maybe calculating the 
+maximum levels a current pagesize could have.
+
+Somethink like:
+	capacity = VTCR_EL2_SL0_TO_LVLS(0b10);
+
+Since a guest never have a smaller pagesize, this could be safe, and ends 
+up being compile-time as well.
+
+[...]
+&gt; 
+&gt; I tried your MULTIPLIER * min_pages version under QEMU with
+&gt; kvm-arm.mode=nested: 4K pages, an IPA limit of 52 bits, and a 40-bit
+&gt; IPA VM whose L1 runs an L2. In all six runs, across two tests, L2&#x27;s
+&gt; first fault that needs a refill hits that WARN_ON_ONCE() and KVM_RUN
+&gt; fails with EIO.
+
+Out of curiosity, is it fully KVM, or are you using QEMU to emulate a 
+4k-pagesize host?
+
+Is it hitting with which value for MULTIPLIER?
+Ah, you mean based in the version that multiplies  
+kvm_mmu_cache_min_pages(), yeah, as I mentioned above, you were right in 
+not using the min for that.
+
+Thanks!
+Leo</pre>
+</details>
+<a href="https://lore.kernel.org/r/aw2VqAAs4yhdeqY7@LeoBrasDK" target="_blank" rel="noopener" class="lore-link">View on lore &#8599;</a>
+<div class="review-comment-signals">Signals: requested_changes, performance_numbers_needed</div>
+</div>
+</div>
 <div class="thread-node depth-0">
 <div class="review-comment">
 <div class="review-comment-header">
@@ -249,22 +578,250 @@
 <span class="badge" style="color:#383d41;background:#e2e3e5">Neutral</span>
 <span class="analysis-source-badge" style="color:#004085;background:#cce5ff" title="Analysis source: LLM">LLM</span>
 </div>
-<div class="review-comment-text">Author acknowledged that using 2x the largest kvm_mmu_cache_min_pages() value was sufficient, but did not consider testing for a higher capacity of 4x as it would allocate more memory without benefits.
-
-Author confirms that the suggestion to increase memcache size from 2x to more than one map per top-up is acceptable and was a deliberate choice.
-
-Author responded to feedback about test results by providing additional information and data from multiple runs on different hardware configurations, showing that the capacity of the vCPU stage-2 memcaches has little effect on performance.
-
-Author addressed Leonardo Bras&#x27; concern that the patch&#x27;s host-wide value for memcache capacity is not optimal, and proposed using the deepest stage-2 KVM can create as a basis for sizing the cache instead. The author provided a revised patch to implement this change.
-
-Author responded to a concern about testing on hardware with FEAT_NV2 by explaining that they used QEMU emulation instead, citing lack of access to such hardware.
-
-Author acknowledged that the VM&#x27;s stage-2 and shadow stage-2s have different kvm_mmu_cache_min_pages() values, which is why a multiplier cannot be used to size the memcache.
-
-Author acknowledged a potential issue with the patch&#x27;s handling of stage-2 memcache sizing, explaining that the current implementation is not incorrect but rather an optimization to reduce memory usage.</div>
+<div class="review-comment-text">Author addressed reviewer feedback about the choice of multiplier for sizing stage-2 memcache and the use of a new struct member to store capacity. The author explained that 2 is the smallest multiple that covers more than one mapping per top-up, but did not provide performance numbers for other multipliers. They also acknowledged that using (MULTIPLIER * kvm_mmu_cache_min_pages(mmu) would be simpler, but argued that a memcache has to be topped up with the same capacity every time and that this is not possible with NV.</div>
 <details class="raw-body-toggle">
 <summary>Show original comment</summary>
-<pre class="raw-body-text">Ah sorry, maybe I am confused.
+<pre class="raw-body-text">On 30/11/2026 07:26, Leonardo Bras wrote:
+&gt; On Mon, Nov 30, 2026 at 06:30:39AM -0800, Usama Arif wrote:
+&gt;&gt; When fewer than kvm_mmu_cache_min_pages() pages are left, a stage-2
+&gt;&gt; fault that may need new tables refills the vCPU&#x27;s memcache to
+&gt;&gt; KVM_ARCH_NR_OBJS_PER_MEMORY_CACHE, 40 on arm64. A map allocates at most
+&gt;&gt; one table per level below the preallocated root, which is
+&gt;&gt; kvm_mmu_cache_min_pages() and at most 3 pages. Only vCPU destruction
+&gt;&gt; frees the memcache, so whatever a refill leaves unused stays allocated:
+&gt;&gt; up to 2.5 MiB per vCPU with 64 KiB pages. On a 64 KiB host running 101
+&gt;&gt; VMs with 4 vCPUs and 1 GiB each, the memcaches held 986 MiB, against
+&gt;&gt; 25 MiB of stage-2 tables in use.
+&gt;&gt;
+&gt;&gt; Size the memcache at twice the largest kvm_mmu_cache_min_pages() of the
+&gt;&gt; VM&#x27;s stage-2s instead,
+&gt; 
+&gt; Why 2? New heuristic to replace the current one? :P
+&gt; 
+&gt; But really, do you have any performance numbers for 1, 2 and 4+ worst-case 
+&gt; block split maps? That would be good to have as a reason for picking a 
+&gt; multiplier.
+&gt; 
+
+2 is the smallest multiple that does what Marc asked for on v1, a
+capacity that covers more than one mapping per top-up [1].
+
+I put numbers in the commit message below and in [2] for using 
+a fixed value of 40 vs 2 x kvm_mmu_cache_min_pages() and didnt see a
+regression so didnt see a reason to test other multipliers, as that would
+just be wasting memory without any performance benefits?
+
+&gt;&gt; so that each refill covers at least two
+&gt;&gt; worst-case maps. With NV, the vCPU&#x27;s memcache also feeds the shadow
+&gt;&gt; stage-2s, and a memcache&#x27;s capacity can&#x27;t change once used, so record
+&gt;&gt; the largest value as each stage-2 is initialised. The VM&#x27;s stage-2 is
+&gt;&gt; set up at VM creation and the first shadow stage-2s by the first
+&gt;&gt; KVM_ARM_VCPU_INIT, before any vCPU can fault, and later shadow stage-2s
+&gt;&gt; have the same size. kvm_phys_addr_ioremap()&#x27;s temporary memcache uses
+&gt;&gt; the same capacity, so arm64 no longer uses the value of
+&gt;&gt; KVM_ARCH_NR_OBJS_PER_MEMORY_CACHE.
+&gt;&gt;
+&gt;&gt; With a 48-bit IPA, the capacity is 4 pages with 16 KiB and 64 KiB pages
+&gt;&gt; and 6 with 4 KiB pages; with the default 40-bit IPA, 2 and 4. On the
+&gt;&gt; host above and on a production host also running 101 VMs with 4 vCPUs
+&gt;&gt; each, both with 64 KiB pages and 48-bit IPA VMs:
+&gt;&gt;
+&gt;&gt;                      memcaches                saved
+&gt;&gt;                      before      after
+&gt;&gt;   host above         986 MiB     81 MiB       905 MiB
+&gt;&gt;   production host    869 MiB     &lt;= 101 MiB   &gt;= 768 MiB
+&gt;&gt;
+&gt;&gt; A memcache now refills at most once every two tables, as a capacity of
+&gt;&gt; 4 does with 4 KiB pages and a 48-bit IPA. Measured that way, per fault
+&gt;&gt; for the median vCPU, one VM at a time:	
+&gt;&gt;
+&gt;&gt;                                         40           4
+&gt;&gt;   2M blocks split under dirty logging   4.9-5.1 us   4.9-5.0 us
+&gt;&gt;   1G block split, then refaulted        2.7-2.8 us   2.8 us
+&gt;&gt;   every fault allocating a table        4.0-4.1 us   3.7-4.1 us
+&gt;&gt;
+&gt; 
+&gt; Would be nice to have numbers for 16k and 64k as well, as longer tables 
+&gt; may just in case longer tables have different impact. If you run them, 
+&gt; please share the numbers for the whole operation, instead of a per-fault 
+&gt; version, as well as which code you used to test this, so people can 
+&gt; reproduce if they want. 
+&gt; 
+
+I tested above with 4K, 16K and 64K base pages and the numbers are
+similar, i.e. no regression found.
+
+Full disclosure, the benchmark was generated by LLM and I didn&#x27;t
+want to put LLM crap in reply, but I can share the raw results and
+benchmark if you would like.
+
+&gt;&gt; Suggested-by: Marc Zyngier &lt;maz@kernel.org&gt;
+&gt;&gt; Signed-off-by: Usama Arif &lt;usama.arif@linux.dev&gt;
+&gt;&gt; ---
+&gt;&gt;  arch/arm64/include/asm/kvm_host.h |  2 ++
+&gt;&gt;  arch/arm64/kvm/mmu.c              | 19 +++++++++++++++----
+&gt;&gt;  2 files changed, 17 insertions(+), 4 deletions(-)
+&gt;&gt;
+&gt;&gt; diff --git a/arch/arm64/include/asm/kvm_host.h b/arch/arm64/include/asm/kvm_host.h
+&gt;&gt; index 97332ffcb1300e..e96c6208686240 100644
+&gt;&gt; --- a/arch/arm64/include/asm/kvm_host.h
+&gt;&gt; +++ b/arch/arm64/include/asm/kvm_host.h
+&gt;&gt; @@ -413,6 +413,8 @@ enum kvm_arm_vm_flavor {
+&gt;&gt;  
+&gt;&gt;  struct kvm_arch {
+&gt;&gt;  	struct kvm_s2_mmu mmu;
+&gt;&gt; +	/* Capacity of the vCPU stage-2 memcaches */
+&gt;&gt; +	int mmu_page_cache_capacity;
+&gt; 
+&gt; Why add a new struct member here, if you could instead use your 
+&gt; (MULTIPLIER * kvm_mmu_cache_min_pages(mmu) when you need it?
+&gt; 
+&gt; You are already calculating kvm_mmu_cache_min_pages() anyway, so it&#x27;s just 
+&gt; one extra operation, see below...
+
+Because a memcache has to be topped up with the same capacity every
+time, and with NV the vCPU&#x27;s memcache is topped up for more than one
+stage-2. __kvm_mmu_topup_memory_cache() has:
+
+	/* It is illegal to request a different capacity across topups. */
+	if (WARN_ON_ONCE(mc-&gt;capacity != capacity))
+		return -EIO;
+
+topup_mmu_memcache() gets the stage-2 that faulted: the VM&#x27;s own for
+L1, a shadow one for L2. The shadow stage-2s are sized from
+kvm_get_pa_bits(), which is kvm_ipa_limit, so they can have more levels
+than the VM&#x27;s stage-2. With 4K pages, a VM with the default 40-bit IPA
+has a 3-level stage-2 and its shadow stage-2s on a 48-bit host have 4,
+so 2 * kvm_mmu_cache_min_pages(mmu) would be 4 for L1&#x27;s faults and 6
+for L2&#x27;s.
+
+I tried your MULTIPLIER * min_pages version under QEMU with
+kvm-arm.mode=nested: 4K pages, an IPA limit of 52 bits, and a 40-bit
+IPA VM whose L1 runs an L2. In all six runs, across two tests, L2&#x27;s
+first fault that needs a refill hits that WARN_ON_ONCE() and KVM_RUN
+fails with EIO.
+
+&gt; 
+&gt;&gt;  	const struct kvm_vm_s2_ops *vm_s2_ops;
+&gt;&gt;  
+&gt;&gt;  	enum kvm_arm_vm_flavor vm_flavor;
+&gt;&gt; diff --git a/arch/arm64/kvm/mmu.c b/arch/arm64/kvm/mmu.c
+&gt;&gt; index 042dc53267cb36..cd0605cce45d2a 100644
+&gt;&gt; --- a/arch/arm64/kvm/mmu.c
+&gt;&gt; +++ b/arch/arm64/kvm/mmu.c
+&gt;&gt; @@ -1045,7 +1045,7 @@ static void kvm_stage2_destroy(struct kvm_pgtable *pgt)
+&gt;&gt;   */
+&gt;&gt;  int kvm_init_stage2_mmu(struct kvm *kvm, struct kvm_s2_mmu *mmu, unsigned long type)
+&gt;&gt;  {
+&gt;&gt; -	int cpu, err;
+&gt;&gt; +	int cpu, err, capacity;
+&gt;&gt;  	struct kvm_pgtable *pgt;
+&gt;&gt;  
+&gt;&gt;  	/* Initialize the VM ops for the VM instance for the first time */
+&gt;&gt; @@ -1086,6 +1086,15 @@ int kvm_init_stage2_mmu(struct kvm *kvm, struct kvm_s2_mmu *mmu, unsigned long t
+&gt;&gt;  		goto out_free_pgtable;
+&gt;&gt;  
+&gt;&gt;  	mmu-&gt;pgt = pgt;
+&gt;&gt; +
+&gt;&gt; +	/*
+&gt;&gt; +	 * The vCPU memcaches serve all of the VM&#x27;s stage-2s and can&#x27;t be
+&gt;&gt; +	 * resized once used, so make them cover two maps on the deepest one.
+&gt;&gt; +	 */
+&gt;&gt; +	capacity = 2 * kvm_mmu_cache_min_pages(mmu);
+&gt;&gt; +	if (capacity &gt; kvm-&gt;arch.mmu_page_cache_capacity)
+&gt;&gt; +		kvm-&gt;arch.mmu_page_cache_capacity = capacity;
+&gt;&gt; +
+&gt; 
+&gt; This would not be needed
+&gt; 
+&gt;&gt;  	if (is_protected_kvm_enabled())
+&gt;&gt;  		return 0;
+&gt;&gt;  
+&gt;&gt; @@ -1317,8 +1326,9 @@ int kvm_phys_addr_ioremap(struct kvm *kvm, phys_addr_t guest_ipa,
+&gt;&gt;  	guest_ipa &amp;= PAGE_MASK;
+&gt;&gt;  
+&gt;&gt;  	for (addr = guest_ipa; addr &lt; guest_ipa + size; addr += PAGE_SIZE) {
+&gt;&gt; -		ret = kvm_mmu_topup_memory_cache(&amp;cache,
+&gt;&gt; -						 kvm_mmu_cache_min_pages(mmu));
+&gt;&gt; +		ret = __kvm_mmu_topup_memory_cache(&amp;cache,
+&gt;&gt; +						   kvm-&gt;arch.mmu_page_cache_capacity,
+&gt;&gt; +						   kvm_mmu_cache_min_pages(mmu));
+&gt; 
+&gt; This neither
+&gt; 
+&gt;&gt;  		if (ret)
+&gt;&gt;  			break;
+&gt;&gt;  
+&gt;&gt; @@ -1669,10 +1679,11 @@ static void *get_mmu_memcache(struct kvm_vcpu *vcpu)
+&gt;&gt;  
+&gt;&gt;  static int topup_mmu_memcache(struct kvm_s2_mmu *mmu, void *memcache)
+&gt;&gt;  {
+&gt;&gt; +	int capacity = kvm_s2_mmu_to_kvm(mmu)-&gt;arch.mmu_page_cache_capacity;
+&gt; 
+&gt; You could have, instead:
+&gt; 
+&gt;   	int min_pages = kvm_mmu_cache_min_pages(mmu);
+&gt; +	int capacity = MULTIPLIER * min_pages;
+&gt; 
+&gt; Which would even make it more clear to the reader that you are using a 
+&gt; multiple instead.
+&gt; 
+&gt;&gt;  
+&gt;&gt;  	if (!is_protected_kvm_enabled())
+&gt;&gt; -		return kvm_mmu_topup_memory_cache(memcache, min_pages);
+&gt;&gt; +		return __kvm_mmu_topup_memory_cache(memcache, capacity, min_pages);
+&gt;&gt;  
+&gt;&gt;  	return topup_hyp_memcache(memcache, min_pages);
+&gt; 
+&gt; 
+&gt; It could even be an one-line change if you want :)
+&gt; 
+&gt; Thanks!
+&gt; Leo
+
+
+[1] https://lore.kernel.org/all/86v75jy48c.wl-maz@kernel.org/
+[2] https://lore.kernel.org/all/d2b6e735-a685-4e79-bb39-2fb75ebecd09@linux.dev/#t
+
+---
+
+On 30/11/2026 10:29, Leonardo Bras wrote:
+&gt; On Mon, Nov 30, 2026 at 05:31:19PM +0000, Usama Arif wrote:
+&gt;&gt;
+&gt;&gt;
+&gt;&gt; On 30/11/2026 07:26, Leonardo Bras wrote:
+&gt;&gt;&gt; On Mon, Nov 30, 2026 at 06:30:39AM -0800, Usama Arif wrote:
+&gt;&gt;&gt;&gt; When fewer than kvm_mmu_cache_min_pages() pages are left, a stage-2
+&gt;&gt;&gt;&gt; fault that may need new tables refills the vCPU&#x27;s memcache to
+&gt;&gt;&gt;&gt; KVM_ARCH_NR_OBJS_PER_MEMORY_CACHE, 40 on arm64. A map allocates at most
+&gt;&gt;&gt;&gt; one table per level below the preallocated root, which is
+&gt;&gt;&gt;&gt; kvm_mmu_cache_min_pages() and at most 3 pages. Only vCPU destruction
+&gt;&gt;&gt;&gt; frees the memcache, so whatever a refill leaves unused stays allocated:
+&gt;&gt;&gt;&gt; up to 2.5 MiB per vCPU with 64 KiB pages. On a 64 KiB host running 101
+&gt;&gt;&gt;&gt; VMs with 4 vCPUs and 1 GiB each, the memcaches held 986 MiB, against
+&gt;&gt;&gt;&gt; 25 MiB of stage-2 tables in use.
+&gt;&gt;&gt;&gt;
+&gt;&gt;&gt;&gt; Size the memcache at twice the largest kvm_mmu_cache_min_pages() of the
+&gt;&gt;&gt;&gt; VM&#x27;s stage-2s instead,
+&gt;&gt;&gt;
+&gt;&gt;&gt; Why 2? New heuristic to replace the current one? :P
+&gt;&gt;&gt;
+&gt;&gt;&gt; But really, do you have any performance numbers for 1, 2 and 4+ worst-case 
+&gt;&gt;&gt; block split maps? That would be good to have as a reason for picking a 
+&gt;&gt;&gt; multiplier.
+&gt;&gt;&gt;
+&gt;&gt;
+&gt;&gt; 2 is the smallest multiple that does what Marc asked for on v1, a
+&gt;&gt; capacity that covers more than one mapping per top-up [1].
+&gt;&gt;
+&gt;&gt; I put numbers in the commit message below and in [2] for using 
+&gt;&gt; a fixed value of 40 vs 2 x kvm_mmu_cache_min_pages() and didnt see a
+&gt;&gt; regression so didnt see a reason to test other multipliers, as that would
+&gt;&gt; just be wasting memory without any performance benefits?
+&gt; 
+&gt; You tested for 2x, I asked if you also tested 1x, 2x, 4x, and so on.
+
+Ah sorry, maybe I am confused.
 
 So the reason I am saying I only did 2x is because Marc asked for a capacity
 that covers more than one map per top-up (so that ruled out 1x),
@@ -272,13 +829,72 @@ and using 2x didnt show any regression for block splitting and faults,
 so I didnt see a reason to test for 4x as thats just allocating more memory
 without any benefits.
 
----
+&gt; 
+&gt; I am not 100% sure Marc asked for a multiple like that, but even if it was, 
 
 Ah no not at all, Marc just said he wants more than one map per top-up.
 
 2x was something I did. I asked if 2x made sense in [1].
 
----
+
+&gt; he seems to be worried about performance on block splitting and re-faulting 
+&gt; (as you tested). Having 1x, 2x and 4x at least would help us better 
+&gt; understand the kind of impact that would have.
+&gt; 
+
+Sure! I have attached it below.
+
+&gt;&gt;
+&gt;&gt;&gt;&gt; so that each refill covers at least two
+&gt;&gt;&gt;&gt; worst-case maps. With NV, the vCPU&#x27;s memcache also feeds the shadow
+&gt;&gt;&gt;&gt; stage-2s, and a memcache&#x27;s capacity can&#x27;t change once used, so record
+&gt;&gt;&gt;&gt; the largest value as each stage-2 is initialised. The VM&#x27;s stage-2 is
+&gt;&gt;&gt;&gt; set up at VM creation and the first shadow stage-2s by the first
+&gt;&gt;&gt;&gt; KVM_ARM_VCPU_INIT, before any vCPU can fault, and later shadow stage-2s
+&gt;&gt;&gt;&gt; have the same size. kvm_phys_addr_ioremap()&#x27;s temporary memcache uses
+&gt;&gt;&gt;&gt; the same capacity, so arm64 no longer uses the value of
+&gt;&gt;&gt;&gt; KVM_ARCH_NR_OBJS_PER_MEMORY_CACHE.
+&gt;&gt;&gt;&gt;
+&gt;&gt;&gt;&gt; With a 48-bit IPA, the capacity is 4 pages with 16 KiB and 64 KiB pages
+&gt;&gt;&gt;&gt; and 6 with 4 KiB pages; with the default 40-bit IPA, 2 and 4. On the
+&gt;&gt;&gt;&gt; host above and on a production host also running 101 VMs with 4 vCPUs
+&gt;&gt;&gt;&gt; each, both with 64 KiB pages and 48-bit IPA VMs:
+&gt;&gt;&gt;&gt;
+&gt;&gt;&gt;&gt;                      memcaches                saved
+&gt;&gt;&gt;&gt;                      before      after
+&gt;&gt;&gt;&gt;   host above         986 MiB     81 MiB       905 MiB
+&gt;&gt;&gt;&gt;   production host    869 MiB     &lt;= 101 MiB   &gt;= 768 MiB
+&gt;&gt;&gt;&gt;
+&gt;&gt;&gt;&gt; A memcache now refills at most once every two tables, as a capacity of
+&gt;&gt;&gt;&gt; 4 does with 4 KiB pages and a 48-bit IPA. Measured that way, per fault
+&gt;&gt;&gt;&gt; for the median vCPU, one VM at a time:	
+&gt;&gt;&gt;&gt;
+&gt;&gt;&gt;&gt;                                         40           4
+&gt;&gt;&gt;&gt;   2M blocks split under dirty logging   4.9-5.1 us   4.9-5.0 us
+&gt;&gt;&gt;&gt;   1G block split, then refaulted        2.7-2.8 us   2.8 us
+&gt;&gt;&gt;&gt;   every fault allocating a table        4.0-4.1 us   3.7-4.1 us
+&gt;&gt;&gt;&gt;
+&gt;&gt;&gt;
+&gt;&gt;&gt; Would be nice to have numbers for 16k and 64k as well, as longer tables 
+&gt;&gt;&gt; may just in case longer tables have different impact. If you run them, 
+&gt;&gt;&gt; please share the numbers for the whole operation, instead of a per-fault 
+&gt;&gt;&gt; version, as well as which code you used to test this, so people can 
+&gt;&gt;&gt; reproduce if they want. 
+&gt;&gt;&gt;
+&gt;&gt;
+&gt;&gt; I tested above with 4K, 16K and 64K base pages and the numbers are
+&gt;&gt; similar, i.e. no regression found.
+&gt;&gt;
+&gt;&gt; Full disclosure, the benchmark was generated by LLM and I didn&#x27;t
+&gt;&gt; want to put LLM crap in reply, but I can share the raw results and
+&gt;&gt; benchmark if you would like.
+&gt; 
+&gt; I think it&#x27;s now even more important that we see the tests, as the 
+&gt; LLM-generated one could be measuring stuff wrong.
+&gt; 
+&gt; Also, the results are important, mainly if they are composed with the 
+&gt; multiplier in the previous comment.  
+&gt; 
 
 Sure, the tests are at [2] and [3]. You need [4] if you want to iterate
 quickly.
@@ -317,7 +933,50 @@ Each cell is the median of the 16 VMs, given as the range over 3 rounds.
 
 The capacity makes no difference beyond the noise, down to 1x.
 
----
+
+&gt;&gt;
+&gt;&gt;&gt;&gt; Suggested-by: Marc Zyngier &lt;maz@kernel.org&gt;
+&gt;&gt;&gt;&gt; Signed-off-by: Usama Arif &lt;usama.arif@linux.dev&gt;
+&gt;&gt;&gt;&gt; ---
+&gt;&gt;&gt;&gt;  arch/arm64/include/asm/kvm_host.h |  2 ++
+&gt;&gt;&gt;&gt;  arch/arm64/kvm/mmu.c              | 19 +++++++++++++++----
+&gt;&gt;&gt;&gt;  2 files changed, 17 insertions(+), 4 deletions(-)
+&gt;&gt;&gt;&gt;
+&gt;&gt;&gt;&gt; diff --git a/arch/arm64/include/asm/kvm_host.h b/arch/arm64/include/asm/kvm_host.h
+&gt;&gt;&gt;&gt; index 97332ffcb1300e..e96c6208686240 100644
+&gt;&gt;&gt;&gt; --- a/arch/arm64/include/asm/kvm_host.h
+&gt;&gt;&gt;&gt; +++ b/arch/arm64/include/asm/kvm_host.h
+&gt;&gt;&gt;&gt; @@ -413,6 +413,8 @@ enum kvm_arm_vm_flavor {
+&gt;&gt;&gt;&gt;  
+&gt;&gt;&gt;&gt;  struct kvm_arch {
+&gt;&gt;&gt;&gt;  	struct kvm_s2_mmu mmu;
+&gt;&gt;&gt;&gt; +	/* Capacity of the vCPU stage-2 memcaches */
+&gt;&gt;&gt;&gt; +	int mmu_page_cache_capacity;
+&gt;&gt;&gt;
+&gt;&gt;&gt; Why add a new struct member here, if you could instead use your 
+&gt;&gt;&gt; (MULTIPLIER * kvm_mmu_cache_min_pages(mmu) when you need it?
+&gt;&gt;&gt;
+&gt;&gt;&gt; You are already calculating kvm_mmu_cache_min_pages() anyway, so it&#x27;s just 
+&gt;&gt;&gt; one extra operation, see below...
+&gt;&gt;
+&gt;&gt; Because a memcache has to be topped up with the same capacity every
+&gt;&gt; time, and with NV the vCPU&#x27;s memcache is topped up for more than one
+&gt;&gt; stage-2.
+&gt; 
+&gt; Ah, I see, the cache is the same based on a vcpu, and the S2_mmu depend on 
+&gt; it being either the canonical mmu or a nested one. I had previously misread 
+&gt; and thought that you were saving the capacity at the s2_mmu instead of 
+&gt; kvm_arch.
+&gt; 
+&gt; I still think there is a better way of doing this, maybe calculating the 
+&gt; maximum levels a current pagesize could have.
+&gt; 
+&gt; Somethink like:
+&gt; 	capacity = VTCR_EL2_SL0_TO_LVLS(0b10);
+&gt; 
+&gt; Since a guest never have a smaller pagesize, this could be safe, and ends 
+&gt; up being compile-time as well.
+&gt; 
 
 Agree that a host-wide value would be nicer: it drops the struct member
 and the reasoning about when the shadow stage-2s are initialised, and
@@ -370,263 +1029,290 @@ That&#x27;s 6 with 4K and 16K pages and 4 with 64K. VMs whose stage-2 has
 fewer levels keep a few more pages per vCPU than this current revision
 though.
 
----
+
+&gt; [...]
+&gt;&gt;
+&gt;&gt; I tried your MULTIPLIER * min_pages version under QEMU with
+&gt;&gt; kvm-arm.mode=nested: 4K pages, an IPA limit of 52 bits, and a 40-bit
+&gt;&gt; IPA VM whose L1 runs an L2. In all six runs, across two tests, L2&#x27;s
+&gt;&gt; first fault that needs a refill hits that WARN_ON_ONCE() and KVM_RUN
+&gt;&gt; fails with EIO.
+&gt; 
+&gt; Out of curiosity, is it fully KVM, or are you using QEMU to emulate a 
+&gt; 4k-pagesize host?
+
 
 QEMU emulates the host. I don&#x27;t have hardware with FEAT_NV2, so L0 is a
 4K kernel booted with kvm-arm.mode=nested in qemu-system-aarch64 with
 TCG (-cpu max, virtualization=on). Only the NV tests ran that way,
 the numbers above are from the Grace host.
 
----
+&gt; 
+&gt; Is it hitting with which value for MULTIPLIER?
+&gt; Ah, you mean based in the version that multiplies  
+&gt; kvm_mmu_cache_min_pages(), yeah, as I mentioned above, you were right in 
+&gt; not using the min for that.
 
 Any multiplier hits it, because the VM&#x27;s stage-2 and the
 shadow ones have different kvm_mmu_cache_min_pages(), 2 and 3 there.
 
----
+&gt; 
+&gt; Thanks!
+&gt; Leo
+
 
 [1] https://lore.kernel.org/all/d2b6e735-a685-4e79-bb39-2fb75ebecd09@linux.dev/
 [2] https://gist.github.com/uarif1/8c52fd4c1fc6f82e8fb5eb1a1ff25411
 [3] https://gist.github.com/uarif1/43164a1c3767aefff38ab5ed558919e6
 [4] https://gist.github.com/uarif1/ca0edf254a28ca1b246a6054c40016e6</pre>
 </details>
-<div class="reply-to-label">&#8627; replying to Leonardo Bras</div>
-<a href="https://lore.kernel.org/r/25bc8bdf-53b4-40ad-ad56-db71aedd0d23@linux.dev" target="_blank" rel="noopener" class="lore-link">View on lore &#8599;</a>
-<div class="review-comment-signals">Signals: acknowledged, did not see a reason to test, author agrees with reviewer&#x27;s feedback</div>
+<a href="https://lore.kernel.org/r/73b7f0a4-9cee-4fad-ae61-667dafd035f9@linux.dev" target="_blank" rel="noopener" class="lore-link">View on lore &#8599;</a>
+<div class="review-comment-signals">Signals: no clear resolution signal, author explained reasoning</div>
 </div>
 <div class="thread-children">
 <div class="thread-node depth-1">
 <div class="review-comment">
 <div class="review-comment-header">
 <span class="review-author">Leonardo Bras</span>
-<a class="date-chip" href="../2026-11-30_ollama_llama3.1-8b.html" title="First appeared in report for 2026-11-30">2026-11-30</a>
-<span class="inline-review-badge">Inline Review</span>
-<span class="review-tag-badge">Reviewed-by</span>
-<span class="badge" style="color:#856404;background:#fff3cd">Needs Work</span>
+<a class="date-chip" href="../2026-12-02_ollama_llama3.1-8b.html" title="First appeared in report for 2026-12-02">2026-12-02</a>
+<span class="badge" style="color:#155724;background:#d4edda">Positive</span>
 <span class="analysis-source-badge" style="color:#004085;background:#cce5ff" title="Analysis source: LLM">LLM</span>
 </div>
-<div class="review-comment-text">Reviewer Leonardo Bras requested testing for various multiples of kvm_mmu_cache_min_pages() to better understand performance impacts on block splitting and re-faulting, citing Marc Zyngier&#x27;s concerns about performance.
-
-Reviewer Leonardo Bras requested seeing test results to verify correctness and also mentioned that the results should be composed with a multiplier from a previous comment.
-
-Reviewer Leonardo Bras pointed out that the patch saves the memcache capacity at the kvm_arch level instead of the S2_mmu level, which he had previously misread. He suggested a different approach to calculating the maximum levels a current pagesize could have using VTCR_EL2_SL0_TO_LVLS(0b10), which would be safe and compile-time.
-
-Reviewer Leonardo Bras asked about the environment and settings used to measure performance improvements, specifically whether a 4k-pagesize host was emulated by QEMU or if it was a native system.</div>
+<div class="review-comment-text">Clarified that non-NV performance numbers from real HW are sufficient, but offered to test the patch if necessary.</div>
 <details class="raw-body-toggle">
 <summary>Show original comment</summary>
-<pre class="raw-body-text">You tested for 2x, I asked if you also tested 1x, 2x, 4x, and so on.
+<pre class="raw-body-text">On Wed, Dec 02, 2026 at 07:59:06AM -0800, Usama Arif wrote:
+&gt; On Tue,  1 Dec 2026 18:19:42 +0000 Leonardo Bras &lt;leo.bras@arm.com&gt; wrote:
+&gt; 
+&gt; &gt; On Tue, Dec 01, 2026 at 12:46:22PM +0000, Leonardo Bras wrote:
+&gt; &gt; &gt; On Mon, Nov 30, 2026 at 08:05:32PM +0000, Usama Arif wrote:
+&gt; &gt; [...]
+&gt; &gt; &gt; &gt; &gt;&gt; I tried your MULTIPLIER * min_pages version under QEMU with
+&gt; &gt; &gt; &gt; &gt;&gt; kvm-arm.mode=nested: 4K pages, an IPA limit of 52 bits, and a 40-bit
+&gt; &gt; &gt; &gt; &gt;&gt; IPA VM whose L1 runs an L2. In all six runs, across two tests, L2&#x27;s
+&gt; &gt; &gt; &gt; &gt;&gt; first fault that needs a refill hits that WARN_ON_ONCE() and KVM_RUN
+&gt; &gt; &gt; &gt; &gt;&gt; fails with EIO.
+&gt; &gt; &gt; &gt; &gt; 
+&gt; &gt; &gt; &gt; &gt; Out of curiosity, is it fully KVM, or are you using QEMU to emulate a 
+&gt; &gt; &gt; &gt; &gt; 4k-pagesize host?
+&gt; &gt; &gt; &gt; 
+&gt; &gt; &gt; &gt; 
+&gt; &gt; &gt; &gt; QEMU emulates the host. I don&#x27;t have hardware with FEAT_NV2, so L0 is a
+&gt; &gt; &gt; &gt; 4K kernel booted with kvm-arm.mode=nested in qemu-system-aarch64 with
+&gt; &gt; &gt; &gt; TCG (-cpu max, virtualization=on). Only the NV tests ran that way,
+&gt; &gt; &gt; &gt; the numbers above are from the Grace host.
+&gt; &gt; &gt; &gt; 
+&gt; &gt; &gt; 
+&gt; &gt; &gt; Ah, I see your point.
+&gt; &gt; &gt; The issue is that QEMU TCG is not really great for gathering performance 
+&gt; &gt; &gt; numbers :(
+&gt; &gt; &gt; 
+&gt; &gt; &gt; I can try running the tests for you in a NV2-enabled machine, if that&#x27;s ok 
+&gt; &gt; &gt; :)
+&gt; &gt; &gt; 
+&gt; &gt; 
+&gt; &gt; Humm, but again, why do you need NV2? That path is tested on both 
+&gt; &gt; user_mem_abort and gmem_abort, it could easily be tested by replacing the 
+&gt; &gt; host kernel.
+&gt; &gt; 
+&gt; &gt; Do you have any limitation replacing the host kernel?
+&gt; &gt; 
+&gt; 
+&gt; (Replying here instead of the previous email for this part of the thread.)
+&gt; 
+&gt; Ah no limitation, and all the numbers are from a patched host kernel on
+&gt; the Grace host. Only the NV tests ran under TCG, and they only check
+&gt; for warnings. None of the performance numbers are from TCG.
+&gt; 
+&gt; It&#x27;s the same code, but only with NV does the vCPU&#x27;s memcache also
+&gt; feed shadow stage-2s, which can be deeper than the VM&#x27;s own stage-2.
+&gt; That&#x27;s why a multiple of the VM&#x27;s kvm_mmu_cache_min_pages() hits the
+&gt; WARN_ON_ONCE() with NV. IMO performance numbers are needed
+&gt; from NV for this, but if they are, could you help as I dont have
+&gt; hardware for it.
+&gt; 
 
-I am not 100% sure Marc asked for a multiple like that, but even if it was, 
-he seems to be worried about performance on block splitting and re-faulting 
-(as you tested). Having 1x, 2x and 4x at least would help us better 
-understand the kind of impact that would have.
-
----
-
-I think it&#x27;s now even more important that we see the tests, as the 
-LLM-generated one could be measuring stuff wrong.
-
-Also, the results are important, mainly if they are composed with the 
-multiplier in the previous comment.
-
----
-
-Ah, I see, the cache is the same based on a vcpu, and the S2_mmu depend on 
-it being either the canonical mmu or a nested one. I had previously misread 
-and thought that you were saving the capacity at the s2_mmu instead of 
-kvm_arch.
-
-I still think there is a better way of doing this, maybe calculating the 
-maximum levels a current pagesize could have.
-
-Somethink like:
-	capacity = VTCR_EL2_SL0_TO_LVLS(0b10);
-
-Since a guest never have a smaller pagesize, this could be safe, and ends 
-up being compile-time as well.
-
-[...]
-
----
-
-Out of curiosity, is it fully KVM, or are you using QEMU to emulate a 
-4k-pagesize host?
-
-Is it hitting with which value for MULTIPLIER?
-Ah, you mean based in the version that multiplies  
-kvm_mmu_cache_min_pages(), yeah, as I mentioned above, you were right in 
-not using the min for that.
+Ah, I get it now.
+I think as long as your non-NV perf numbers are from real HW, it should 
+be fine. But sure, I can test it if it&#x27;s relevant to anyone.
 
 Thanks!
-Leo</pre>
+Leo
+</pre>
 </details>
 <div class="reply-to-label">&#8627; replying to Usama Arif</div>
-<a href="https://lore.kernel.org/r/aw3AnC5-mg-do28R@LeoBrasDK" target="_blank" rel="noopener" class="lore-link">View on lore &#8599;</a>
-<div class="review-comment-signals">Signals: requested changes, performance impact, importance of verification</div>
-</div>
-<div class="thread-children">
-<div class="thread-node depth-2">
-<div class="review-comment">
-<div class="review-comment-header">
-<span class="review-author">Usama Arif (author)</span>
-<a class="date-chip" href="../2026-11-30_ollama_llama3.1-8b.html" title="First appeared in report for 2026-11-30">2026-11-30</a>
-<span class="badge" style="color:#856404;background:#fff3cd">Needs Work</span>
-<span class="analysis-source-badge" style="color:#004085;background:#cce5ff" title="Analysis source: LLM">LLM</span>
-</div>
-<div class="review-comment-text">Author acknowledged the need for a capacity that covers more than one mapping per top-up, agreed to use a fixed value of 2 x kvm_mmu_cache_min_pages() as it didn&#x27;t cause a regression and no performance benefits were seen from testing other multipliers.
-
-Author acknowledged reviewer&#x27;s concern about potential performance regression due to increased memcache size, reported no regression found after testing with different base page sizes.
-
-Author acknowledged that the current implementation of __kvm_mmu_topup_memory_cache() will fail when trying to top up a memcache with a different capacity, and explained why using a multiplier * min_pages approach would lead to incorrect sizing for shadow stage-2s. Author did not confirm a fix is planned.
-
-Author acknowledged that the patch needs to handle the case where kvm_mmu_cache_min_pages() is not a power of two, agreed to adjust the calculation in v2.</div>
-<details class="raw-body-toggle">
-<summary>Show original comment</summary>
-<pre class="raw-body-text">2 is the smallest multiple that does what Marc asked for on v1, a
-capacity that covers more than one mapping per top-up [1].
-
-I put numbers in the commit message below and in [2] for using 
-a fixed value of 40 vs 2 x kvm_mmu_cache_min_pages() and didnt see a
-regression so didnt see a reason to test other multipliers, as that would
-just be wasting memory without any performance benefits?
-
----
-
-I tested above with 4K, 16K and 64K base pages and the numbers are
-similar, i.e. no regression found.
-
-Full disclosure, the benchmark was generated by LLM and I didn&#x27;t
-want to put LLM crap in reply, but I can share the raw results and
-benchmark if you would like.
-
----
-
-Because a memcache has to be topped up with the same capacity every
-time, and with NV the vCPU&#x27;s memcache is topped up for more than one
-stage-2. __kvm_mmu_topup_memory_cache() has:
-
-	/* It is illegal to request a different capacity across topups. */
-	if (WARN_ON_ONCE(mc-&gt;capacity != capacity))
-		return -EIO;
-
-topup_mmu_memcache() gets the stage-2 that faulted: the VM&#x27;s own for
-L1, a shadow one for L2. The shadow stage-2s are sized from
-kvm_get_pa_bits(), which is kvm_ipa_limit, so they can have more levels
-than the VM&#x27;s stage-2. With 4K pages, a VM with the default 40-bit IPA
-has a 3-level stage-2 and its shadow stage-2s on a 48-bit host have 4,
-so 2 * kvm_mmu_cache_min_pages(mmu) would be 4 for L1&#x27;s faults and 6
-for L2&#x27;s.
-
-I tried your MULTIPLIER * min_pages version under QEMU with
-kvm-arm.mode=nested: 4K pages, an IPA limit of 52 bits, and a 40-bit
-IPA VM whose L1 runs an L2. In all six runs, across two tests, L2&#x27;s
-first fault that needs a refill hits that WARN_ON_ONCE() and KVM_RUN
-fails with EIO.
-
----
-
-[1] https://lore.kernel.org/all/86v75jy48c.wl-maz@kernel.org/
-[2] https://lore.kernel.org/all/d2b6e735-a685-4e79-bb39-2fb75ebecd09@linux.dev/#t</pre>
-</details>
-<div class="reply-to-label">&#8627; replying to Leonardo Bras</div>
-<a href="https://lore.kernel.org/r/73b7f0a4-9cee-4fad-ae61-667dafd035f9@linux.dev" target="_blank" rel="noopener" class="lore-link">View on lore &#8599;</a>
-<div class="review-comment-signals">Signals: acknowledged need for fix, agreed with approach, no_regression_found</div>
-</div>
-<div class="thread-children">
-<div class="thread-node depth-3" id="2026-11-30">
-<div class="review-comment">
-<div class="review-comment-header">
-<span class="review-author">Leonardo Bras</span>
-<a class="date-chip" href="../2026-11-30_ollama_llama3.1-8b.html" title="First appeared in report for 2026-11-30">2026-11-30</a>
-<span class="inline-review-badge">Inline Review</span>
-<span class="review-tag-badge">Reviewed-by</span>
-<span class="badge" style="color:#856404;background:#fff3cd">Needs Work</span>
-<span class="analysis-source-badge" style="color:#004085;background:#cce5ff" title="Analysis source: LLM">LLM</span>
-</div>
-<div class="review-comment-text">Reviewer Leonardo Bras questioned the choice of multiplier 2, requesting performance numbers for 1, 2, and 4+ worst-case block split maps to justify selecting a specific value.
-
-Reviewer Leonardo Bras requested additional performance data for 16k and 64k page sizes, including the whole operation time, to better understand the impact of longer tables on memcache refills.
-
-Reviewer Leonardo Bras suggested using a multiplier of the existing kvm_mmu_cache_min_pages() calculation instead of adding a new struct member to store the capacity.
-
-Reviewer Leonardo Bras suggested an alternative way to calculate the memcache capacity by introducing a multiplier, making it clearer that a multiple is being used.
-
-Reviewer suggested a minor simplification to the patch, implying that it is ready for review and approval.</div>
-<details class="raw-body-toggle">
-<summary>Show original comment</summary>
-<pre class="raw-body-text">Why 2? New heuristic to replace the current one? :P
-
-But really, do you have any performance numbers for 1, 2 and 4+ worst-case 
-block split maps? That would be good to have as a reason for picking a 
-multiplier.
-
----
-
-Would be nice to have numbers for 16k and 64k as well, as longer tables 
-may just in case longer tables have different impact. If you run them, 
-please share the numbers for the whole operation, instead of a per-fault 
-version, as well as which code you used to test this, so people can 
-reproduce if they want.
-
----
-
-Why add a new struct member here, if you could instead use your 
-(MULTIPLIER * kvm_mmu_cache_min_pages(mmu) when you need it?
-
-You are already calculating kvm_mmu_cache_min_pages() anyway, so it&#x27;s just 
-one extra operation, see below...
-
----
-
-You could have, instead:
-
-  	int min_pages = kvm_mmu_cache_min_pages(mmu);
-+	int capacity = MULTIPLIER * min_pages;
-
-Which would even make it more clear to the reader that you are using a 
-multiple instead.
-
----
-
-It could even be an one-line change if you want :)
-
-Thanks!
-Leo</pre>
-</details>
-<div class="reply-to-label">&#8627; replying to Usama Arif</div>
-<a href="https://lore.kernel.org/r/aw2VqAAs4yhdeqY7@LeoBrasDK" target="_blank" rel="noopener" class="lore-link">View on lore &#8599;</a>
-<div class="review-comment-signals">Signals: requested justification, performance numbers, requested changes</div>
+<div class="review-comment-signals">Signals: ACKNOWLEDGMENT</div>
 </div>
 </div>
-<div class="thread-node depth-3" id="2026-12-01">
+</div>
+</div>
+<div class="thread-node depth-0" id="2026-12-01">
 <div class="review-comment">
 <div class="review-comment-header">
 <span class="review-author">Leonardo Bras</span>
 <a class="date-chip" href="../2026-12-01_ollama_llama3.1-8b.html" title="First appeared in report for 2026-12-01">2026-12-01</a>
-<span class="inline-review-badge">Inline Review</span>
-<span class="review-tag-badge">Reviewed-by</span>
 <span class="badge" style="color:#856404;background:#fff3cd">Needs Work</span>
 <span class="analysis-source-badge" style="color:#004085;background:#cce5ff" title="Analysis source: LLM">LLM</span>
 </div>
-<div class="review-comment-text">Reviewer requested additional performance data to assess potential regression at 1x capacity, suggesting evaluation of impact on fault handling
-
-The reviewer suggested retesting the 16 KiB split case and repeating tests for a guest memory backed by 4 KiB level-1 blocks to further validate the patch&#x27;s performance improvements.
-
-Reviewer suggested using get_kvm_ipa_limit() to size the stage-2 memcache capacity, as it is a runtime value that can be updated in the future and is already marked as __ro_after_init.
-
-Reviewer Leonardo Bras questioned the need for doubling the memcache capacity, citing that results show similar performance for both 1x and 2x configurations, and suggested an alternative formula to calculate the capacity based on stage-2 page table levels.
-
-Reviewer Leonardo Bras noted that QEMU TCG is not suitable for gathering performance numbers and offered to run the tests on an NV2-enabled machine
-
-Reviewer Leonardo Bras suggested using the stage2_pgtable_levels approach to size the stage-2 memcache, rather than relying on kvm_mmu_cache_min_pages()
-
-Reviewer noted that the patch does not handle the case where a VM has multiple stage-2s, and requested that the largest capacity be recorded for each one.</div>
+<div class="review-comment-text">Reviewer Leonardo Bras requested additional performance testing for different multipliers of the memcache capacity, specifically 1x, 2x, and 4x, to better understand their impact on block splitting and re-faulting</div>
 <details class="raw-body-toggle">
 <summary>Show original comment</summary>
-<pre class="raw-body-text">Okay, but if he was worried about performance regression, I think it would 
+<pre class="raw-body-text">On Mon, Nov 30, 2026 at 08:05:32PM +0000, Usama Arif wrote:
+&gt; 
+&gt; 
+&gt; On 30/11/2026 10:29, Leonardo Bras wrote:
+&gt; &gt; On Mon, Nov 30, 2026 at 05:31:19PM +0000, Usama Arif wrote:
+&gt; &gt;&gt;
+&gt; &gt;&gt;
+&gt; &gt;&gt; On 30/11/2026 07:26, Leonardo Bras wrote:
+&gt; &gt;&gt;&gt; On Mon, Nov 30, 2026 at 06:30:39AM -0800, Usama Arif wrote:
+&gt; &gt;&gt;&gt;&gt; When fewer than kvm_mmu_cache_min_pages() pages are left, a stage-2
+&gt; &gt;&gt;&gt;&gt; fault that may need new tables refills the vCPU&#x27;s memcache to
+&gt; &gt;&gt;&gt;&gt; KVM_ARCH_NR_OBJS_PER_MEMORY_CACHE, 40 on arm64. A map allocates at most
+&gt; &gt;&gt;&gt;&gt; one table per level below the preallocated root, which is
+&gt; &gt;&gt;&gt;&gt; kvm_mmu_cache_min_pages() and at most 3 pages. Only vCPU destruction
+&gt; &gt;&gt;&gt;&gt; frees the memcache, so whatever a refill leaves unused stays allocated:
+&gt; &gt;&gt;&gt;&gt; up to 2.5 MiB per vCPU with 64 KiB pages. On a 64 KiB host running 101
+&gt; &gt;&gt;&gt;&gt; VMs with 4 vCPUs and 1 GiB each, the memcaches held 986 MiB, against
+&gt; &gt;&gt;&gt;&gt; 25 MiB of stage-2 tables in use.
+&gt; &gt;&gt;&gt;&gt;
+&gt; &gt;&gt;&gt;&gt; Size the memcache at twice the largest kvm_mmu_cache_min_pages() of the
+&gt; &gt;&gt;&gt;&gt; VM&#x27;s stage-2s instead,
+&gt; &gt;&gt;&gt;
+&gt; &gt;&gt;&gt; Why 2? New heuristic to replace the current one? :P
+&gt; &gt;&gt;&gt;
+&gt; &gt;&gt;&gt; But really, do you have any performance numbers for 1, 2 and 4+ worst-case 
+&gt; &gt;&gt;&gt; block split maps? That would be good to have as a reason for picking a 
+&gt; &gt;&gt;&gt; multiplier.
+&gt; &gt;&gt;&gt;
+&gt; &gt;&gt;
+&gt; &gt;&gt; 2 is the smallest multiple that does what Marc asked for on v1, a
+&gt; &gt;&gt; capacity that covers more than one mapping per top-up [1].
+&gt; &gt;&gt;
+&gt; &gt;&gt; I put numbers in the commit message below and in [2] for using 
+&gt; &gt;&gt; a fixed value of 40 vs 2 x kvm_mmu_cache_min_pages() and didnt see a
+&gt; &gt;&gt; regression so didnt see a reason to test other multipliers, as that would
+&gt; &gt;&gt; just be wasting memory without any performance benefits?
+&gt; &gt; 
+&gt; &gt; You tested for 2x, I asked if you also tested 1x, 2x, 4x, and so on.
+&gt; 
+&gt; Ah sorry, maybe I am confused.
+&gt; 
+&gt; So the reason I am saying I only did 2x is because Marc asked for a capacity
+&gt; that covers more than one map per top-up (so that ruled out 1x),
+&gt; and using 2x didnt show any regression for block splitting and faults,
+&gt; so I didnt see a reason to test for 4x as thats just allocating more memory
+&gt; without any benefits.
+&gt; 
+
+Okay, but if he was worried about performance regression, I think it would 
 be nice to have the results for 1x as well, just to evaluate how much of a 
 regression that is.
 
----
+&gt; &gt; 
+&gt; &gt; I am not 100% sure Marc asked for a multiple like that, but even if it was, 
+&gt; 
+&gt; Ah no not at all, Marc just said he wants more than one map per top-up.
+&gt; 
+&gt; 2x was something I did. I asked if 2x made sense in [1].
+&gt; 
+&gt; 
+&gt; &gt; he seems to be worried about performance on block splitting and re-faulting 
+&gt; &gt; (as you tested). Having 1x, 2x and 4x at least would help us better 
+&gt; &gt; understand the kind of impact that would have.
+&gt; &gt; 
+&gt; 
+&gt; Sure! I have attached it below.
+&gt; 
+&gt; &gt;&gt;
+&gt; &gt;&gt;&gt;&gt; so that each refill covers at least two
+&gt; &gt;&gt;&gt;&gt; worst-case maps. With NV, the vCPU&#x27;s memcache also feeds the shadow
+&gt; &gt;&gt;&gt;&gt; stage-2s, and a memcache&#x27;s capacity can&#x27;t change once used, so record
+&gt; &gt;&gt;&gt;&gt; the largest value as each stage-2 is initialised. The VM&#x27;s stage-2 is
+&gt; &gt;&gt;&gt;&gt; set up at VM creation and the first shadow stage-2s by the first
+&gt; &gt;&gt;&gt;&gt; KVM_ARM_VCPU_INIT, before any vCPU can fault, and later shadow stage-2s
+&gt; &gt;&gt;&gt;&gt; have the same size. kvm_phys_addr_ioremap()&#x27;s temporary memcache uses
+&gt; &gt;&gt;&gt;&gt; the same capacity, so arm64 no longer uses the value of
+&gt; &gt;&gt;&gt;&gt; KVM_ARCH_NR_OBJS_PER_MEMORY_CACHE.
+&gt; &gt;&gt;&gt;&gt;
+&gt; &gt;&gt;&gt;&gt; With a 48-bit IPA, the capacity is 4 pages with 16 KiB and 64 KiB pages
+&gt; &gt;&gt;&gt;&gt; and 6 with 4 KiB pages; with the default 40-bit IPA, 2 and 4. On the
+&gt; &gt;&gt;&gt;&gt; host above and on a production host also running 101 VMs with 4 vCPUs
+&gt; &gt;&gt;&gt;&gt; each, both with 64 KiB pages and 48-bit IPA VMs:
+&gt; &gt;&gt;&gt;&gt;
+&gt; &gt;&gt;&gt;&gt;                      memcaches                saved
+&gt; &gt;&gt;&gt;&gt;                      before      after
+&gt; &gt;&gt;&gt;&gt;   host above         986 MiB     81 MiB       905 MiB
+&gt; &gt;&gt;&gt;&gt;   production host    869 MiB     &lt;= 101 MiB   &gt;= 768 MiB
+&gt; &gt;&gt;&gt;&gt;
+&gt; &gt;&gt;&gt;&gt; A memcache now refills at most once every two tables, as a capacity of
+&gt; &gt;&gt;&gt;&gt; 4 does with 4 KiB pages and a 48-bit IPA. Measured that way, per fault
+&gt; &gt;&gt;&gt;&gt; for the median vCPU, one VM at a time:	
+&gt; &gt;&gt;&gt;&gt;
+&gt; &gt;&gt;&gt;&gt;                                         40           4
+&gt; &gt;&gt;&gt;&gt;   2M blocks split under dirty logging   4.9-5.1 us   4.9-5.0 us
+&gt; &gt;&gt;&gt;&gt;   1G block split, then refaulted        2.7-2.8 us   2.8 us
+&gt; &gt;&gt;&gt;&gt;   every fault allocating a table        4.0-4.1 us   3.7-4.1 us
+&gt; &gt;&gt;&gt;&gt;
+&gt; &gt;&gt;&gt;
+&gt; &gt;&gt;&gt; Would be nice to have numbers for 16k and 64k as well, as longer tables 
+&gt; &gt;&gt;&gt; may just in case longer tables have different impact. If you run them, 
+&gt; &gt;&gt;&gt; please share the numbers for the whole operation, instead of a per-fault 
+&gt; &gt;&gt;&gt; version, as well as which code you used to test this, so people can 
+&gt; &gt;&gt;&gt; reproduce if they want. 
+&gt; &gt;&gt;&gt;
+&gt; &gt;&gt;
+&gt; &gt;&gt; I tested above with 4K, 16K and 64K base pages and the numbers are
+&gt; &gt;&gt; similar, i.e. no regression found.
+&gt; &gt;&gt;
+&gt; &gt;&gt; Full disclosure, the benchmark was generated by LLM and I didn&#x27;t
+&gt; &gt;&gt; want to put LLM crap in reply, but I can share the raw results and
+&gt; &gt;&gt; benchmark if you would like.
+&gt; &gt; 
+&gt; &gt; I think it&#x27;s now even more important that we see the tests, as the 
+&gt; &gt; LLM-generated one could be measuring stuff wrong.
+&gt; &gt; 
+&gt; &gt; Also, the results are important, mainly if they are composed with the 
+&gt; &gt; multiplier in the previous comment.  
+&gt; &gt; 
+&gt; 
+&gt; Sure, the tests are at [2] and [3]. You need [4] if you want to iterate
+&gt; quickly.
+&gt; 
+&gt; I ran them on one Grace host (72 CPU). The minimum is the 3 pages with
+&gt; 4K and 2 with 16K and 64K, so the capacities are:
+&gt; 
+&gt;                40    4x    2x    1x
+&gt;   4K           40    12     6     3
+&gt;   16K, 64K     40     8     4     2
+&gt; 
+&gt; Each run creates 16 VMs with 4 vCPUs, one VM at a time. Each vCPU times
+&gt; its KVM_RUN with CLOCK_MONOTONIC until the guest exits through MMIO at
+&gt; the end of the phase, and the programs check that every store landed.
+&gt; Each cell is the median of the 16 VMs, given as the range over 3 rounds.
+&gt; 
+&gt;   split   kvmsplit. Each vCPU writes one page of every huge page in its
+&gt;           1 GiB share, so stage-2 maps them as blocks. Then dirty
+&gt;           logging is enabled (no eager splitting) and each vCPU writes
+&gt;           another page of every block, so each write splits a block and
+&gt;           allocates a table: 512 2M blocks per vCPU with 4K, 32 32M
+&gt;           blocks with 16K, 2 512M blocks with 64K. Time per VM: the
+&gt;           slowest vCPU&#x27;s split.
+&gt;   sparse  kvmsparse. 8000 one-page memslots per vCPU, one last-level
+&gt;           table span apart, so every fault takes a table and the
+&gt;           memcache refills as often as it can. Time per VM: from the
+&gt;           first KVM_RUN to the last vCPU&#x27;s exit.
+&gt; 
+&gt;   ms per VM          40           4x           2x           1x
+&gt;   4K   split         2.59-2.82    2.60-2.68    2.60-2.66    2.65-2.68
+&gt;        sparse        31.4-32.5    30.4-31.5    30.2-31.9    30.3-32.1
+&gt;   16K  split         0.157-0.184  0.197-0.205  0.198-0.206  0.197-0.205
+&gt;        sparse        36.1-37.4    36.0-36.6    35.6-37.9    35.6-36.5
+&gt;   64K  split         0.025-0.026  0.026        0.026-0.027  0.028-0.029
+&gt;        sparse        51.9-52.3    50.2-51.6    49.8-50.8    50.4-52.4
+&gt; 
+&gt; The capacity makes no difference beyond the noise, down to 1x.
+&gt; 
 
 Cool!
 Just in case, I would also retest 16k split for 40, as it&#x27;s the only one 
@@ -635,13 +1321,80 @@ that differs significantly from the others.
 I also recommend repeating the tests for a guest memory backed by 4k 
 level-1 blocks (1G), as it would stress a bit more the cache.
 
----
+&gt; 
+&gt; &gt;&gt;
+&gt; &gt;&gt;&gt;&gt; Suggested-by: Marc Zyngier &lt;maz@kernel.org&gt;
+&gt; &gt;&gt;&gt;&gt; Signed-off-by: Usama Arif &lt;usama.arif@linux.dev&gt;
+&gt; &gt;&gt;&gt;&gt; ---
+&gt; &gt;&gt;&gt;&gt;  arch/arm64/include/asm/kvm_host.h |  2 ++
+&gt; &gt;&gt;&gt;&gt;  arch/arm64/kvm/mmu.c              | 19 +++++++++++++++----
+&gt; &gt;&gt;&gt;&gt;  2 files changed, 17 insertions(+), 4 deletions(-)
+&gt; &gt;&gt;&gt;&gt;
+&gt; &gt;&gt;&gt;&gt; diff --git a/arch/arm64/include/asm/kvm_host.h b/arch/arm64/include/asm/kvm_host.h
+&gt; &gt;&gt;&gt;&gt; index 97332ffcb1300e..e96c6208686240 100644
+&gt; &gt;&gt;&gt;&gt; --- a/arch/arm64/include/asm/kvm_host.h
+&gt; &gt;&gt;&gt;&gt; +++ b/arch/arm64/include/asm/kvm_host.h
+&gt; &gt;&gt;&gt;&gt; @@ -413,6 +413,8 @@ enum kvm_arm_vm_flavor {
+&gt; &gt;&gt;&gt;&gt;  
+&gt; &gt;&gt;&gt;&gt;  struct kvm_arch {
+&gt; &gt;&gt;&gt;&gt;  	struct kvm_s2_mmu mmu;
+&gt; &gt;&gt;&gt;&gt; +	/* Capacity of the vCPU stage-2 memcaches */
+&gt; &gt;&gt;&gt;&gt; +	int mmu_page_cache_capacity;
+&gt; &gt;&gt;&gt;
+&gt; &gt;&gt;&gt; Why add a new struct member here, if you could instead use your 
+&gt; &gt;&gt;&gt; (MULTIPLIER * kvm_mmu_cache_min_pages(mmu) when you need it?
+&gt; &gt;&gt;&gt;
+&gt; &gt;&gt;&gt; You are already calculating kvm_mmu_cache_min_pages() anyway, so it&#x27;s just 
+&gt; &gt;&gt;&gt; one extra operation, see below...
+&gt; &gt;&gt;
+&gt; &gt;&gt; Because a memcache has to be topped up with the same capacity every
+&gt; &gt;&gt; time, and with NV the vCPU&#x27;s memcache is topped up for more than one
+&gt; &gt;&gt; stage-2.
+&gt; &gt; 
+&gt; &gt; Ah, I see, the cache is the same based on a vcpu, and the S2_mmu depend on 
+&gt; &gt; it being either the canonical mmu or a nested one. I had previously misread 
+&gt; &gt; and thought that you were saving the capacity at the s2_mmu instead of 
+&gt; &gt; kvm_arch.
+&gt; &gt; 
+&gt; &gt; I still think there is a better way of doing this, maybe calculating the 
+&gt; &gt; maximum levels a current pagesize could have.
+&gt; &gt; 
+&gt; &gt; Somethink like:
+&gt; &gt; 	capacity = VTCR_EL2_SL0_TO_LVLS(0b10);
+&gt; &gt; 
+&gt; &gt; Since a guest never have a smaller pagesize, this could be safe, and ends 
+&gt; &gt; up being compile-time as well.
+&gt; &gt; 
+&gt; 
+&gt; Agree that a host-wide value would be nicer: it drops the struct member
+&gt; and the reasoning about when the shadow stage-2s are initialised, and
+&gt; it can be compile-time. SL0 = 0b10 isn&#x27;t the deepest stage-2 with 16K
+&gt; pages, though: with LPA2 and a 52-bit IPA it has 4 levels (SL0 =
+&gt; 0b11).
+&gt; 
+&gt; How about we size the cache for the deepest stage-2 KVM can
+&gt; create, the one for a 52-bit IPA? No stage-2 can be deeper: neither a
+&gt; VM&#x27;s IPA nor the shadow stage-2s&#x27; can exceed kvm_ipa_limit, and
+&gt; kvm_ipa_limit is at most 52 bits.
 
 I think it makes sense, but using plain 52 here would not be great if this 
 get to increase in the future. What if we use get_kvm_ipa_limit() instead?
 It&#x27;s not built-time, but it&#x27;s __ro_after_init.
 
----
+
+&gt; 
+&gt; Something like below maybe?
+&gt; 
+&gt; diff -urN a/arch/arm64/kvm/mmu.c b/arch/arm64/kvm/mmu.c
+&gt; --- a/arch/arm64/kvm/mmu.c	2026-11-17 16:28:54.000000000 -0800
+&gt; +++ b/arch/arm64/kvm/mmu.c	2026-11-30 11:39:13.490652336 -0800
+&gt; @@ -1289,6 +1289,9 @@
+&gt;  				    kvm_host_pa, mc);
+&gt;  }
+&gt;  
+&gt; +/* Two maps on the deepest stage-2, which has a 52-bit IPA */
+&gt; +#define KVM_MMU_CACHE_CAPACITY	(2 * (stage2_pgtable_levels(52) - 1))
+&gt; +
 
 If your results show the same performance for 1x, why we care about using 
 2x here? 
@@ -651,7 +1404,55 @@ Maybe something like
 
 Adding a multiplier here would be ok if it has better performance.
 
----
+&gt;  /**
+&gt;   * kvm_phys_addr_ioremap - map a device range to guest IPA
+&gt;   *
+&gt; @@ -1317,8 +1320,8 @@
+&gt;  	guest_ipa &amp;= PAGE_MASK;
+&gt;  
+&gt;  	for (addr = guest_ipa; addr &lt; guest_ipa + size; addr += PAGE_SIZE) {
+&gt; -		ret = kvm_mmu_topup_memory_cache(&amp;cache,
+&gt; -						 kvm_mmu_cache_min_pages(mmu));
+&gt; +		ret = __kvm_mmu_topup_memory_cache(&amp;cache, KVM_MMU_CACHE_CAPACITY,
+&gt; +						   kvm_mmu_cache_min_pages(mmu));
+&gt;  		if (ret)
+&gt;  			break;
+&gt;  
+&gt; @@ -1672,7 +1675,7 @@
+&gt;  	int min_pages = kvm_mmu_cache_min_pages(mmu);
+&gt;  
+&gt;  	if (!is_protected_kvm_enabled())
+&gt; -		return kvm_mmu_topup_memory_cache(memcache, min_pages);
+&gt; +		return __kvm_mmu_topup_memory_cache(memcache, KVM_MMU_CACHE_CAPACITY, min_pages);
+&gt;  
+&gt;  	return topup_hyp_memcache(memcache, min_pages);
+&gt;  }
+
+Yeah, that&#x27;s the idea :)
+
+&gt; 
+&gt; That&#x27;s 6 with 4K and 16K pages and 4 with 64K. VMs whose stage-2 has
+&gt; fewer levels keep a few more pages per vCPU than this current revision
+&gt; though.
+&gt; 
+&gt; 
+&gt; &gt; [...]
+&gt; &gt;&gt;
+&gt; &gt;&gt; I tried your MULTIPLIER * min_pages version under QEMU with
+&gt; &gt;&gt; kvm-arm.mode=nested: 4K pages, an IPA limit of 52 bits, and a 40-bit
+&gt; &gt;&gt; IPA VM whose L1 runs an L2. In all six runs, across two tests, L2&#x27;s
+&gt; &gt;&gt; first fault that needs a refill hits that WARN_ON_ONCE() and KVM_RUN
+&gt; &gt;&gt; fails with EIO.
+&gt; &gt; 
+&gt; &gt; Out of curiosity, is it fully KVM, or are you using QEMU to emulate a 
+&gt; &gt; 4k-pagesize host?
+&gt; 
+&gt; 
+&gt; QEMU emulates the host. I don&#x27;t have hardware with FEAT_NV2, so L0 is a
+&gt; 4K kernel booted with kvm-arm.mode=nested in qemu-system-aarch64 with
+&gt; TCG (-cpu max, virtualization=on). Only the NV tests ran that way,
+&gt; the numbers above are from the Grace host.
+&gt; 
 
 Ah, I see your point.
 The issue is that QEMU TCG is not really great for gathering performance 
@@ -660,49 +1461,144 @@ numbers :(
 I can try running the tests for you in a NV2-enabled machine, if that&#x27;s ok 
 :)
 
----
+&gt; &gt; 
+&gt; &gt; Is it hitting with which value for MULTIPLIER?
+&gt; &gt; Ah, you mean based in the version that multiplies  
+&gt; &gt; kvm_mmu_cache_min_pages(), yeah, as I mentioned above, you were right in 
+&gt; &gt; not using the min for that.
+&gt; 
+&gt; Any multiplier hits it, because the VM&#x27;s stage-2 and the
+&gt; shadow ones have different kvm_mmu_cache_min_pages(), 2 and 3 there.
 
 All right, let&#x27;s instead use the stage2_pgtable_levels approach from above, 
-with
+with   
+
+&gt; 
+&gt; &gt; 
+&gt; &gt; Thanks!
+&gt; &gt; Leo
+&gt; 
+&gt; 
+&gt; [1] https://lore.kernel.org/all/d2b6e735-a685-4e79-bb39-2fb75ebecd09@linux.dev/
+&gt; [2] https://gist.github.com/uarif1/8c52fd4c1fc6f82e8fb5eb1a1ff25411
+&gt; [3] https://gist.github.com/uarif1/43164a1c3767aefff38ab5ed558919e6
+&gt; [4] https://gist.github.com/uarif1/ca0edf254a28ca1b246a6054c40016e6
+&gt; 
+
+Thanks!
+Leo
 
 ---
 
-Thanks!
-Leo</pre>
-</details>
-<div class="reply-to-label">&#8627; replying to Usama Arif</div>
-<a href="https://lore.kernel.org/r/aw7BnXVknDuMjEFD@LeoBrasDK" target="_blank" rel="noopener" class="lore-link">View on lore &#8599;</a>
-<div class="review-comment-signals">Signals: requested changes, requested additional testing, alternative solution</div>
-</div>
-</div>
-</div>
-</div>
-</div>
-</div>
-</div>
-</div>
-<div class="thread-node depth-0">
-<div class="review-comment">
-<div class="review-comment-header">
-<span class="review-author">Leonardo Bras</span>
-<a class="date-chip" href="../2026-12-01_ollama_llama3.1-8b.html" title="First appeared in report for 2026-12-01">2026-12-01</a>
-<span class="badge" style="color:#856404;background:#fff3cd">Needs Work</span>
-<span class="analysis-source-badge" style="color:#004085;background:#cce5ff" title="Analysis source: LLM">LLM</span>
-</div>
-<div class="review-comment-text">Reviewer Leonardo Bras questioned the necessity of NV2 and suggested testing the path by replacing the host kernel, inquiring about potential limitations to doing so.</div>
-<details class="raw-body-toggle">
-<summary>Show original comment</summary>
-<pre class="raw-body-text">Humm, but again, why do you need NV2? That path is tested on both 
+On Tue, Dec 01, 2026 at 12:46:22PM +0000, Leonardo Bras wrote:
+&gt; On Mon, Nov 30, 2026 at 08:05:32PM +0000, Usama Arif wrote:
+[...]
+&gt; &gt; &gt;&gt; I tried your MULTIPLIER * min_pages version under QEMU with
+&gt; &gt; &gt;&gt; kvm-arm.mode=nested: 4K pages, an IPA limit of 52 bits, and a 40-bit
+&gt; &gt; &gt;&gt; IPA VM whose L1 runs an L2. In all six runs, across two tests, L2&#x27;s
+&gt; &gt; &gt;&gt; first fault that needs a refill hits that WARN_ON_ONCE() and KVM_RUN
+&gt; &gt; &gt;&gt; fails with EIO.
+&gt; &gt; &gt; 
+&gt; &gt; &gt; Out of curiosity, is it fully KVM, or are you using QEMU to emulate a 
+&gt; &gt; &gt; 4k-pagesize host?
+&gt; &gt; 
+&gt; &gt; 
+&gt; &gt; QEMU emulates the host. I don&#x27;t have hardware with FEAT_NV2, so L0 is a
+&gt; &gt; 4K kernel booted with kvm-arm.mode=nested in qemu-system-aarch64 with
+&gt; &gt; TCG (-cpu max, virtualization=on). Only the NV tests ran that way,
+&gt; &gt; the numbers above are from the Grace host.
+&gt; &gt; 
+&gt; 
+&gt; Ah, I see your point.
+&gt; The issue is that QEMU TCG is not really great for gathering performance 
+&gt; numbers :(
+&gt; 
+&gt; I can try running the tests for you in a NV2-enabled machine, if that&#x27;s ok 
+&gt; :)
+&gt; 
+
+Humm, but again, why do you need NV2? That path is tested on both 
 user_mem_abort and gmem_abort, it could easily be tested by replacing the 
 host kernel.
 
 Do you have any limitation replacing the host kernel?
 
 Thanks!
+Leo
+
+---
+
+On Wed, Dec 02, 2026 at 07:59:06AM -0800, Usama Arif wrote:
+&gt; On Tue,  1 Dec 2026 18:19:42 +0000 Leonardo Bras &lt;leo.bras@arm.com&gt; wrote:
+&gt; 
+&gt; &gt; On Tue, Dec 01, 2026 at 12:46:22PM +0000, Leonardo Bras wrote:
+&gt; &gt; &gt; On Mon, Nov 30, 2026 at 08:05:32PM +0000, Usama Arif wrote:
+&gt; &gt; [...]
+&gt; &gt; &gt; &gt; &gt;&gt; I tried your MULTIPLIER * min_pages version under QEMU with
+&gt; &gt; &gt; &gt; &gt;&gt; kvm-arm.mode=nested: 4K pages, an IPA limit of 52 bits, and a 40-bit
+&gt; &gt; &gt; &gt; &gt;&gt; IPA VM whose L1 runs an L2. In all six runs, across two tests, L2&#x27;s
+&gt; &gt; &gt; &gt; &gt;&gt; first fault that needs a refill hits that WARN_ON_ONCE() and KVM_RUN
+&gt; &gt; &gt; &gt; &gt;&gt; fails with EIO.
+&gt; &gt; &gt; &gt; &gt; 
+&gt; &gt; &gt; &gt; &gt; Out of curiosity, is it fully KVM, or are you using QEMU to emulate a 
+&gt; &gt; &gt; &gt; &gt; 4k-pagesize host?
+&gt; &gt; &gt; &gt; 
+&gt; &gt; &gt; &gt; 
+&gt; &gt; &gt; &gt; QEMU emulates the host. I don&#x27;t have hardware with FEAT_NV2, so L0 is a
+&gt; &gt; &gt; &gt; 4K kernel booted with kvm-arm.mode=nested in qemu-system-aarch64 with
+&gt; &gt; &gt; &gt; TCG (-cpu max, virtualization=on). Only the NV tests ran that way,
+&gt; &gt; &gt; &gt; the numbers above are from the Grace host.
+&gt; &gt; &gt; &gt; 
+&gt; &gt; &gt; 
+&gt; &gt; &gt; Ah, I see your point.
+&gt; &gt; &gt; The issue is that QEMU TCG is not really great for gathering performance 
+&gt; &gt; &gt; numbers :(
+&gt; &gt; &gt; 
+&gt; &gt; &gt; I can try running the tests for you in a NV2-enabled machine, if that&#x27;s ok 
+&gt; &gt; &gt; :)
+&gt; &gt; &gt; 
+&gt; &gt; 
+&gt; &gt; Humm, but again, why do you need NV2? That path is tested on both 
+&gt; &gt; user_mem_abort and gmem_abort, it could easily be tested by replacing the 
+&gt; &gt; host kernel.
+&gt; &gt; 
+&gt; &gt; Do you have any limitation replacing the host kernel?
+&gt; &gt; 
+&gt; 
+&gt; (Replying here instead of the previous email for this part of the thread.)
+&gt; 
+&gt; Ah no limitation, and all the numbers are from a patched host kernel on
+&gt; the Grace host. Only the NV tests ran under TCG, and they only check
+&gt; for warnings. None of the performance numbers are from TCG.
+&gt; 
+&gt; It&#x27;s the same code, but only with NV does the vCPU&#x27;s memcache also
+&gt; feed shadow stage-2s, which can be deeper than the VM&#x27;s own stage-2.
+&gt; That&#x27;s why a multiple of the VM&#x27;s kvm_mmu_cache_min_pages() hits the
+&gt; WARN_ON_ONCE() with NV. IMO performance numbers are needed
+&gt; from NV for this, but if they are, could you help as I dont have
+&gt; hardware for it.
+&gt; 
+
+Ah, I get it now.
+I think as long as your non-NV perf numbers are from real HW, it should 
+be fine. But sure, I can test it if it&#x27;s relevant to anyone.
+
+Thanks!
 Leo</pre>
 </details>
-<a href="https://lore.kernel.org/r/aw8PvUkTjrYv5dlq@LeoBrasDK" target="_blank" rel="noopener" class="lore-link">View on lore &#8599;</a>
-<div class="review-comment-signals">Signals: requested changes</div>
+<a href="https://lore.kernel.org/r/aw7BnXVknDuMjEFD@LeoBrasDK" target="_blank" rel="noopener" class="lore-link">View on lore &#8599;</a>
+<div class="review-comment-signals">Signals: requested additional testing</div>
+</div>
+</div>
+<div class="thread-node depth-0" id="2026-12-02">
+<div class="review-comment">
+<div class="review-comment-header">
+<span class="review-author">Usama Arif</span>
+<a class="date-chip" href="../2026-12-02_ollama_llama3.1-8b.html" title="First appeared in report for 2026-12-02">2026-12-02</a>
+<span class="badge" style="color:#383d41;background:#e2e3e5">Neutral</span>
+<span class="analysis-source-badge" style="color:#004085;background:#cce5ff" title="Analysis source: LLM">LLM</span>
+</div>
+<div class="review-comment-text">Acknowledged the patch&#x27;s limitations and requested performance numbers from NV tests to validate its correctness.</div>
 </div>
 </div>
 </div>
