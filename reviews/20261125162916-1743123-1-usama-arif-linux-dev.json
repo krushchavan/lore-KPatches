@@ -9,10 +9,73 @@
       "reviews": [
         {
           "author": "Björn Töpel",
-          "summary": "Reviewer noted that the divisor in the agg_size_fac calculation should be max(PAGE_SIZE, rx_page_size) / rx_page_size to correctly account for buffer allocation sizes and page pool ring size on 64K-page kernels.",
+          "summary": "Reviewer Björn Töpel pointed out that using BNXT_RX_PAGE_SIZE as the denominator in the calculation of agg_size_fac may be incorrect, suggesting rxr->rx_page_size should be used instead to avoid double-counting larger RX buffers. He also questioned whether the default agg pool buffer size is too large on 64K systems and suggested a system knob might be needed.",
           "sentiment": "needs_work",
           "sentiment_signals": [
-            "reviewer provided a suggested fix"
+            "requested changes",
+            "questioned design choice"
+          ],
+          "has_inline_review": true,
+          "tags_given": [
+            "Reviewed-by"
+          ],
+          "analysis_source": "llm",
+          "raw_body": "Hmm, shouldn't the denominator be rxr->rx_page_size rather than\nBNXT_RX_PAGE_SIZE?\n\nbnxt_rx_agg_ring_fill_level() already accounts for larger RX buffers, so\nusing the default buffer size here seems to account for the override\ntwice.\n\nIIUC, the purpose of agg_size_fac is to convert the number of posted RX\nbuffers into the number of recyclable backing allocations.\n\nE.g. an iouring 16K override would result in a smaller (too small?)\npool.\n\nThis patch had me thinking; The default agg pool buffer size is 32K on\n64K systems. That's quite a step up from the default 4K on 4K systems.\n8x more RX buffer memory as an effect of using a system with larger\npages... maybe there's a need for a system knob? That's pretty wasteful,\nunless the workload is really HWGRO friendly.\n\n\nBjörn",
+          "reply_to": "Usama Arif",
+          "message_date": "2026-11-26",
+          "message_id": "87zeuvkgv6.fsf@all.your.base.are.belong.to.us",
+          "email": "bjorn@kernel.org",
+          "is_maintainer": false
+        },
+        {
+          "author": "Usama Arif (author)",
+          "summary": "Author acknowledged a mistake in their previous patch and agreed to correct it by changing the denominator of agg_size_fac from rxr->rx_page_size to max(PAGE_SIZE, rxr->rx_page_size) / BNXT_RX_PAGE_SIZE.\n\nThe author is addressing a concern that the patch's fix for the agg page pool ring size on 64K-page kernels was incorrect, and they are explaining their reasoning behind changing the divisor to max(PAGE_SIZE, rx_page_size) / rx_page_size. They claim this change fixes the issue on 64K arm64 hosts with BCM57508 (32 queues, 1024 RX descriptors), where a TCP receiver that drained its sockets every 1.5 s left about 1.8 GiB less memory in the agg page pools after the fix.\n\nAuthor acknowledged that the patch does not fully address the issue on 64K-page kernels, proposed an alternative solution (letting rx-buf-len go below 32K) but stated it's out of scope for this fix.",
+          "sentiment": "needs_work",
+          "sentiment_signals": [
+            "acknowledged a mistake",
+            "agreed to correct it",
+            "clarification",
+            "explanation",
+            "acknowledged a limitation",
+            "proposed an alternative"
+          ],
+          "has_inline_review": false,
+          "tags_given": [],
+          "analysis_source": "llm",
+          "raw_body": "Ummm, yes, you are right :) With rx_page_size as the denominator,\nagg_size_fac is the number of buffers per page pool allocation, which\nis what f7dbedba6312 intended. I think the proper fix is below:\n\n---\n\nFrom: Usama Arif <usama.arif@linux.dev>\nDate: Mon, 23 Nov 2026 17:24:04 -0800\nSubject: [PATCH] eth: bnxt: fix the agg page pool recycle ring size\nMIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: 8bit\n\nCommit f7dbedba6312 (\"eth: bnxt: take page size into account for page\npool recycling rings\") sized the recycle ring of the agg page pool in\npages, dividing the agg ring size by the number of agg buffers per page.\nCommit c55bf90a2112 (\"eth: bnxt: adjust the fill level of agg queues\nwith larger buffers\") changed the divisor to rx_page_size /\nBNXT_RX_PAGE_SIZE, which is wrong in two cases:\n\n- On 64K-page kernels rx_page_size can only be 32K, so the divisor is\n  1, although each 64K page holds two agg buffers. With 1024 RX\n  descriptors the agg ring posts 2048 buffers in 1024 pages, while the\n  recycle ring can cache 2048 pages, or 128 MiB per RX queue.\n\n- When a memory provider sets rx_page_size above PAGE_SIZE, each buffer\n  is its own allocation and the fill level is already divided by\n  rx_page_size / BNXT_RX_PAGE_SIZE. Dividing again gives a 4K kernel\n  with 16K buffers a 256-entry ring for 1024 posted buffers.\n\nDivide the fill level by the number of buffers per allocation,\nmax(PAGE_SIZE, rx_page_size) / rx_page_size. Nothing changes for\nkernels with pages of 32K or less that use the default buffer size.\n\nOn a 64K arm64 host with a BCM57508 (32 queues, 1024 RX descriptors), a\nTCP receiver that drained its sockets every 1.5 s left about 1.8 GiB\nless memory in the agg page pools after the fix, 64 MiB per busy queue.\n\nFixes: c55bf90a2112 (\"eth: bnxt: adjust the fill level of agg queues with larger buffers\")\nSuggested-by: Bjrn Tpel <bjorn@kernel.org>\nSigned-off-by: Usama Arif <usama.arif@linux.dev>\n---\n drivers/net/ethernet/broadcom/bnxt/bnxt.c | 3 ++-\n 1 file changed, 2 insertions(+), 1 deletion(-)\n\ndiff --git a/drivers/net/ethernet/broadcom/bnxt/bnxt.c b/drivers/net/ethernet/broadcom/bnxt/bnxt.c\nindex 52606db3f7b4a8..85ce4b2e297ecb 100644\n--- a/drivers/net/ethernet/broadcom/bnxt/bnxt.c\n+++ b/drivers/net/ethernet/broadcom/bnxt/bnxt.c\n@@ -3948,7 +3948,8 @@ static int bnxt_alloc_rx_page_pool(struct bnxt *bp,\n \t\t\t\t   struct bnxt_rx_ring_info *rxr,\n \t\t\t\t   int numa_node)\n {\n-\tunsigned int agg_size_fac = rxr->rx_page_size / BNXT_RX_PAGE_SIZE;\n+\tunsigned int agg_size_fac = max(PAGE_SIZE, rxr->rx_page_size) /\n+\t\t\t\t    rxr->rx_page_size;\n \tconst unsigned int rx_size_fac = PAGE_SIZE / SZ_4K;\n \tstruct page_pool_params pp = { 0 };\n \tstruct page_pool *pool;\n-- \n2.53.1-Meta\n\n---\n\nLetting rx-buf-len go below 32K on 64K kernels would be one way to do\nit maybe? Although I guess that is something for net-next and not a fix.\n\nThanks for the review!\nUsama",
+          "reply_to": "Björn Töpel",
+          "message_date": "2026-11-26",
+          "message_id": "b5da37f5-78c4-4f88-afa3-ecf3710f702a@linux.dev",
+          "email": "usama.arif@linux.dev",
+          "is_maintainer": false
+        },
+        {
+          "author": "netdev-bot+sashiko",
+          "summary": "The reviewer noted that on 64K-page kernels, rx_page_size is always 32K, so dividing by max(PAGE_SIZE, rx_page_size) / BNXT_RX_PAGE_SIZE would result in the ring size matching the number of pages the agg ring uses, which may not be the intended behavior.\n\nThe reviewer pointed out that using max(PAGE_SIZE, rxr->rx_page_size) / BNXT_RX_PAGE_SIZE as the divisor can lead to undersizing of the recycle ring on 4K and 16K kernels when rx_page_size > PAGE_SIZE. They provided two examples with 32K buffers where this occurs, and suggested replacing BNXT_RX_PAGE_SIZE with rxr->rx_page_size in the divisor to fix both the 64K oversizing and this undersizing.\n\nThe reviewer noted that the patch does not address configurations where rx_page_size is greater than PAGE_SIZE, and suggested adding a clarification to the commit message.",
+          "sentiment": "needs_work",
+          "sentiment_signals": [
+            "Medium",
+            "undersizing",
+            "requested changes"
+          ],
+          "has_inline_review": true,
+          "tags_given": [
+            "Reviewed-by"
+          ],
+          "analysis_source": "llm",
+          "raw_body": "Thank you for your contribution! Sashiko AI review found 1 potential\nissue(s) to consider.\n\nCritical: 0  High: 0  Medium: 1  Low: 0\n\nIf you believe none of the issues are legitimate, please reply to each\nissue of Medium severity or higher and explain why the AI is wrong.\nIf any of them are legitimate and you plan to respin, please let patchwork\nknow by including \"pw-bot: cr\" as a separate line at the end of your reply\n(one such reply per series is enough).\n\n- [Medium] In `bnxt_alloc_rx_page_pool()`\n  (drivers/net/ethernet/broadcom/bnxt/bnxt.c), the new `agg_size_fac =\\u2026\n\n--\n\neth: bnxt: fix the agg page pool ring size on 64K-page kernels\n\nThis commit changes how bnxt_alloc_rx_page_pool() sizes the recycle ring\nof the agg page pool. The ring size is now divided by\nmax(PAGE_SIZE, rx_page_size) / BNXT_RX_PAGE_SIZE. On 64K-page kernels\nrx_page_size is always 32K, and with this change the ring again matches\nthe number of pages the agg ring uses.\n\n---\n\n[Severity: Medium]\n\nShould the divisor here be rxr->rx_page_size instead of BNXT_RX_PAGE_SIZE?\n\nThe two values are equal only when rx_page_size == BNXT_RX_PAGE_SIZE.\nThat is always true on 64K kernels, which is why the 64K case is fixed.\n\nOn 4K and 16K kernels with rx_page_size > PAGE_SIZE, the fill level is\nalready divided by this factor in bnxt_rx_agg_ring_fill_level():\n\n\tif (rxr->rx_page_size > BNXT_RX_PAGE_SIZE)\n\t\tfill_level /= rxr->rx_page_size / BNXT_RX_PAGE_SIZE;\n\nWhen rx_page_size >= PAGE_SIZE, __bnxt_alloc_rx_netmem() also uses one\nwhole pool unit per agg buffer:\n\n\t} else {\n\t\tnetmem = page_pool_alloc_netmems(rxr->page_pool, gfp);\n\nSo doesn't this line:\n\n\tpp.pool_size = bnxt_rx_agg_ring_fill_level(bp, rxr) / agg_size_fac;\n\napply the rx_page_size / BNXT_RX_PAGE_SIZE factor twice?\n\nTwo examples with 32K buffers:\n\n  4K kernel: the agg ring posts rx_agg_ring_size / 8 pool units, but\n  pool_size is rx_agg_ring_size / 64, which is 8x too small.\n\n  16K kernel: the agg ring posts rx_agg_ring_size / 2 pool units, but\n  pool_size is rx_agg_ring_size / 4, which is 2x too small.\n\nThis setup can be reached when a memory provider sets rx_page_size, either\nthrough devmem NETDEV_A_DMABUF_RX_PAGE_SIZE or through io_uring zcrx\nrx_buf_len. __netdev_queue_config() copies that value into the queue\nconfig, and bnxt_validate_qcfg() accepts values up to\nBNXT_MAX_RX_PAGE_SIZE on P5+ chips. Recycled net_iovs that don't fit in\nthe ptr_ring then go back to the provider through mp_ops->release_netmem()\nand are not cached.\n\nWould max(PAGE_SIZE, rxr->rx_page_size) / rxr->rx_page_size fix both the\n64K oversizing and this undersizing?\n\nOn the same point, the commit message says:\n\n---\n\nThis patch does leave those configurations unchanged. However, the divisor\nfrom c55bf90a2112, the commit in the Fixes tag, is still wrong there when\nrx_page_size > PAGE_SIZE. Could the commit message say so?",
+          "reply_to": "Usama Arif",
+          "message_date": "2026-11-26",
+          "message_id": "179571227642.3135.2867727383240259452@kernel.org",
+          "email": "netdev-bot+sashiko@kernel.org",
+          "is_maintainer": false
+        },
+        {
+          "author": "Björn Töpel",
+          "summary": "Reviewer noted that the original fix was correct and did not require any changes, but still provided a Reviewed-by tag.",
+          "sentiment": "neutral",
+          "sentiment_signals": [
+            "no clear signal"
           ],
           "has_inline_review": false,
           "tags_given": [
@@ -28,7 +91,35 @@
         }
       ],
       "analysis_source": "llm-per-reviewer",
-      "patch_summary": "This patch fixes a bug in the Broadcom NIC driver (bnxt) that affects the size of the aggregate page pool recycle ring on 64K-page kernels. The issue arises from incorrect calculation of the fill level, which is divided by the number of buffers per allocation instead of just the buffer size. This leads to under-sized rings and reduced memory efficiency. The patch corrects this by dividing the fill level by the maximum of the page size and the rx_page_size, ensuring that the ring size is correctly calculated for both 64K-page kernels and systems with larger buffer sizes."
+      "patch_summary": "This patch fixes an issue in the Broadcom bnxt driver where the aggregate (agg) page pool ring size is incorrectly calculated on 64K-page kernels. The problem arises because the divisor used to calculate the ring size is always 1 when rx_page_size is 32K, leading to a cache that can hold twice as many pages as the agg ring uses. This causes memory waste and can lead to issues like reduced cached memory. To fix this, the patch changes the divisor to be the larger of PAGE_SIZE and rx_page_size, restoring the original size calculation."
+    },
+    "2026-12-03": {
+      "report_file": "2026-12-03_ollama_llama3.1-8b.html",
+      "developer": "Usama Arif",
+      "reviews": [
+        {
+          "author": "Pavel Begunkov",
+          "summary": "Reviewer Pavel Begunkov noted that the ring_ptr in the agg page pool is not used by normal zcrx buffer circulation and suggested shrinking it to save memory",
+          "sentiment": "needs_work",
+          "sentiment_signals": [
+            "suggested improvement",
+            "memory savings"
+          ],
+          "has_inline_review": true,
+          "tags_given": [
+            "Reviewed-by"
+          ],
+          "analysis_source": "llm",
+          "raw_body": "Fwiw, the normal zcrx buffer circulation doesn't use ring_ptr, so\nwe can even shrink it to save memory.",
+          "reply_to": "Björn Töpel",
+          "message_date": "2026-12-03",
+          "message_id": "a21f2b4b-ae97-478a-81da-3f21161e0790@gmail.com",
+          "email": "asml.silence@gmail.com",
+          "is_maintainer": false
+        }
+      ],
+      "analysis_source": "llm-per-reviewer",
+      "patch_summary": "This patch fixes an issue in the Broadcom bnxt driver where the aggregate (agg) page pool ring size is incorrectly calculated on 64K-page kernels. The problem arises because the divisor used to calculate the ring size is always 1 when rx_page_size is 32K, leading to a cache that can hold twice as many pages as the agg ring uses. This causes memory waste and can lead to issues like reduced cached memory. To fix this, the patch changes the divisor to be the larger of PAGE_SIZE and rx_page_size, restoring the original size calculation."
     }
   }
 }

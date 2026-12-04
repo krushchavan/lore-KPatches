@@ -238,7 +238,7 @@
     <div class="home-link"><a href="../index.html">&larr; Back to reports</a></div>
     <h1>[PATCH v5 0/3] mm: fix workingset refaults in the zswap writeback path</h1>
     <div class="lore-link"><a href="https://lore.kernel.org/all/20261201175729.790028-1-alex@ghiti.fr/" target="_blank">View on lore.kernel.org &rarr;</a></div>
-    <div class="date-range">Submitted: <strong>2026-12-01</strong>&nbsp;&nbsp;&middot;&nbsp;&nbsp;Last comment: <strong>2026-12-02</strong><div class="date-range-nav">Active on: <a href="#2026-12-02">2026-12-02</a> &bull; <a href="#2026-12-01">2026-12-01</a></div></div>
+    <div class="date-range">Submitted: <strong>2026-12-01</strong>&nbsp;&nbsp;&middot;&nbsp;&nbsp;Last comment: <strong>2026-12-04</strong><div class="date-range-nav">Active on: <a href="#2026-12-04">2026-12-04</a> &bull; <a href="#2026-12-03">2026-12-03</a> &bull; <a href="#2026-12-02">2026-12-02</a> &bull; <a href="#2026-12-01">2026-12-01</a></div></div>
     <div class="patch-summary-block"><div class="patch-summary-label">Patch summary</div><div class="patch-summary-text">This patch series fixes two issues in the zswap writeback path that cause incorrect workingset refaults. The first issue is over-counting at writeback, where a buffer folio allocated by the shrinker is counted as a refault. The second issue is lost eviction cookies at reclaim, where the original cookie is overwritten when adding the buffer to the swap cache. To fix these issues, the patch series preserves the shadow within zswap itself and moves the refault evaluation out of the swap-cache allocator into the swap-in callers. This results in a significant reduction (29-80%) in workingset refaults, activations, and restores for anonymous pages.</div></div>
     <div class="thread-tree">
 <div class="thread-node depth-0" id="2026-12-01">
@@ -246,14 +246,43 @@
 <div class="review-comment-header">
 <span class="review-author">Yosry Ahmed</span>
 <a class="date-chip" href="../2026-12-01_ollama_llama3.1-8b.html" title="First appeared in report for 2026-12-01">2026-12-01</a>
+<span class="inline-review-badge">Inline Review</span>
 <span class="review-tag-badge">Reviewed-by</span>
 <span class="badge" style="color:#856404;background:#fff3cd">Needs Work</span>
 <span class="analysis-source-badge" style="color:#004085;background:#cce5ff" title="Analysis source: LLM">LLM</span>
 </div>
-<div class="review-comment-text">Reviewer Yosry Ahmed expressed concerns that the patch is too invasive and may interact poorly with other features like vswap and swap tiering. They suggested that the problems could be addressed by teaching the swap cache to handle folios added for paths other than swapin, potentially simplifying the implementation.</div>
+<div class="review-comment-text">Reviewer Yosry Ahmed expressed concerns that the patch series is too invasive and may interact poorly with incoming vswap and swap tiering work, suggesting that handling this within the swap cache could simplify the implementation.</div>
 <details class="raw-body-toggle">
 <summary>Show original comment</summary>
-<pre class="raw-body-text">I admittedly did not look at the individual patches yet, but this
+<pre class="raw-body-text">On Tue, Dec 1, 2026 at 9:57 AM Alexandre Ghiti &lt;alex@ghiti.fr&gt; wrote:
+&gt;
+&gt; When an anonymous folio is reclaimed, workingset_eviction() stores a
+&gt; &quot;shadow&quot; (the eviction cookie) in the swap slot so that a later swap-in
+&gt; can be recognised as a refault and, if the refault distance is short
+&gt; enough, the page can be re-activated. This is how anon workingset/refault
+&gt; detection has worked since commit aae466b0052e (&quot;mm/swap: implement
+&gt; workingset detection for anonymous LRU&quot;).
+&gt;
+&gt; zswap writeback breaks this in two independent ways:
+&gt;
+&gt;   - Over-count at writeback: the shrinker allocates a buffer folio in the
+&gt;     swap cache, and the allocation path counts that folio as a refault.
+&gt;
+&gt;   - Lost eviction cookie at reclaim: adding the buffer to the swap cache
+&gt;     overwrites the slot&#x27;s shadow, so the original cookie is lost; when the
+&gt;     buffer folio is finally reclaimed a fresh, inaccurate cookie is minted
+&gt;     in its place.
+&gt;
+&gt; This series preserves the shadow within zswap itself, without any new
+&gt; swap-table or swap-slot state. At writeback, instead of erasing the freed
+&gt; zswap entry, the captured shadow is parked in the zswap tree in its place,
+&gt; so it outlives the writeback buffer folio.
+&gt;
+&gt; Finally, the refault evaluation is moved out of the swap-cache allocator
+&gt; into the swap-in callers, so allocating the writeback buffer is no longer
+&gt; miscounted as a refault.
+
+I admittedly did not look at the individual patches yet, but this
 seems to be too invasive. I also wonder how this would interact with
 incoming vswap and swap tiering work. Seems like it would become a
 generic problem whenever we need to move a page between swap tiers, we
@@ -267,14 +296,428 @@ shadow alive inside zswap on writeback. I think patch 1 only moved the
 refault out of the swap cache but kept allocating a new shadow?
 
 I wonder if both problems can be tackled at once if we handle this
-within the swap cache, and if the implementation would be simpler.</pre>
+within the swap cache, and if the implementation would be simpler.
+
+---
+
+On Tue, Dec 1, 2026 at 7:33 PM Nhat Pham &lt;nphamcs@gmail.com&gt; wrote:
+&gt;
+&gt; On Tue, Dec 1, 2026 at 11:17 AM Yosry Ahmed &lt;yosry@kernel.org&gt; wrote:
+&gt; &gt;
+&gt; &gt; On Tue, Dec 1, 2026 at 9:57 AM Alexandre Ghiti &lt;alex@ghiti.fr&gt; wrote:
+&gt; &gt; &gt;
+&gt; &gt; &gt; When an anonymous folio is reclaimed, workingset_eviction() stores a
+&gt; &gt; &gt; &quot;shadow&quot; (the eviction cookie) in the swap slot so that a later swap-in
+&gt; &gt; &gt; can be recognised as a refault and, if the refault distance is short
+&gt; &gt; &gt; enough, the page can be re-activated. This is how anon workingset/refault
+&gt; &gt; &gt; detection has worked since commit aae466b0052e (&quot;mm/swap: implement
+&gt; &gt; &gt; workingset detection for anonymous LRU&quot;).
+&gt; &gt; &gt;
+&gt; &gt; &gt; zswap writeback breaks this in two independent ways:
+&gt; &gt; &gt;
+&gt; &gt; &gt;   - Over-count at writeback: the shrinker allocates a buffer folio in the
+&gt; &gt; &gt;     swap cache, and the allocation path counts that folio as a refault.
+&gt; &gt; &gt;
+&gt; &gt; &gt;   - Lost eviction cookie at reclaim: adding the buffer to the swap cache
+&gt; &gt; &gt;     overwrites the slot&#x27;s shadow, so the original cookie is lost; when the
+&gt; &gt; &gt;     buffer folio is finally reclaimed a fresh, inaccurate cookie is minted
+&gt; &gt; &gt;     in its place.
+&gt; &gt; &gt;
+&gt; &gt; &gt; This series preserves the shadow within zswap itself, without any new
+&gt; &gt; &gt; swap-table or swap-slot state. At writeback, instead of erasing the freed
+&gt; &gt; &gt; zswap entry, the captured shadow is parked in the zswap tree in its place,
+&gt; &gt; &gt; so it outlives the writeback buffer folio.
+&gt; &gt; &gt;
+&gt; &gt; &gt; Finally, the refault evaluation is moved out of the swap-cache allocator
+&gt; &gt; &gt; into the swap-in callers, so allocating the writeback buffer is no longer
+&gt; &gt; &gt; miscounted as a refault.
+&gt; &gt;
+&gt; &gt; I admittedly did not look at the individual patches yet, but this
+&gt; &gt; seems to be too invasive. I also wonder how this would interact with
+&gt; &gt; incoming vswap and swap tiering work. Seems like it would become a
+&gt; &gt; generic problem whenever we need to move a page between swap tiers, we
+&gt; &gt; have to allocate a folio in the swap cache, but we want to keep the
+&gt; &gt; shadow intact and avoid reactivation.
+&gt;
+&gt; Yep. We rely on swap cache as the synchronization point, so
+&gt; unfortunately it will be a problem for all form of backend transfer
+&gt; down the line.
+&gt;
+&gt; &gt;
+&gt; &gt; Seems like both problems can be fixed if we can teach the swap cache
+&gt; &gt; about a folio being added for paths other than swapin? Patch 1 reads
+&gt; &gt; like it does this, but seems like we still need patch 3 to keep the
+&gt; &gt; shadow alive inside zswap on writeback. I think patch 1 only moved the
+&gt; &gt; refault out of the swap cache but kept allocating a new shadow?
+&gt; &gt;
+&gt; &gt; I wonder if both problems can be tackled at once if we handle this
+&gt; &gt; within the swap cache, and if the implementation would be simpler.
+&gt;
+&gt; Porting this solution to vswap kind of gives you the generic solution
+&gt; that you&#x27;re interested in.
+&gt;
+&gt; In vswap world, we add a per-swap-cluster array for the backend. So
+&gt; instead of moving the shadow to the zswap tree during writeback, we
+&gt; will move the shadow to that array instead (and everything else in
+&gt; this patch series stay the same). That is plenty generic - it will
+&gt; work for all form of backend transfer mechanisms that rely on swap
+&gt; cache as the synchronization point.
+&gt;
+&gt; (I&#x27;m not sure if we&#x27;ll have enough tags in 32 bit systems though -
+&gt; might have to add a type field for that setup).
+&gt;
+&gt; So basically, this is another reason that you kind of need vswap for
+&gt; efficient and sound backend transfer :)
+
+I agree that vswap provides a better place for this, but I honestly
+don&#x27;t like shoving the shadow into the zswap entry in the meantime.
+Would this be cleaner / more generic if it&#x27;s done within the
+swapcache? We can always move it to vswap later as needed.
+
+---
+
+On Tue, Dec 1, 2026 at 8:40 PM Nhat Pham &lt;nphamcs@gmail.com&gt; wrote:
+&gt;
+&gt; On Tue, Dec 1, 2026 at 9:33 PM Yosry Ahmed &lt;yosry@kernel.org&gt; wrote:
+&gt; &gt;
+&gt; &gt; On Tue, Dec 1, 2026 at 7:33 PM Nhat Pham &lt;nphamcs@gmail.com&gt; wrote:
+&gt; &gt; &gt;
+&gt; &gt; &gt; On Tue, Dec 1, 2026 at 11:17 AM Yosry Ahmed &lt;yosry@kernel.org&gt; wrote:
+&gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; On Tue, Dec 1, 2026 at 9:57 AM Alexandre Ghiti &lt;alex@ghiti.fr&gt; wrote:
+&gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; When an anonymous folio is reclaimed, workingset_eviction() stores a
+&gt; &gt; &gt; &gt; &gt; &quot;shadow&quot; (the eviction cookie) in the swap slot so that a later swap-in
+&gt; &gt; &gt; &gt; &gt; can be recognised as a refault and, if the refault distance is short
+&gt; &gt; &gt; &gt; &gt; enough, the page can be re-activated. This is how anon workingset/refault
+&gt; &gt; &gt; &gt; &gt; detection has worked since commit aae466b0052e (&quot;mm/swap: implement
+&gt; &gt; &gt; &gt; &gt; workingset detection for anonymous LRU&quot;).
+&gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; zswap writeback breaks this in two independent ways:
+&gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt;   - Over-count at writeback: the shrinker allocates a buffer folio in the
+&gt; &gt; &gt; &gt; &gt;     swap cache, and the allocation path counts that folio as a refault.
+&gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt;   - Lost eviction cookie at reclaim: adding the buffer to the swap cache
+&gt; &gt; &gt; &gt; &gt;     overwrites the slot&#x27;s shadow, so the original cookie is lost; when the
+&gt; &gt; &gt; &gt; &gt;     buffer folio is finally reclaimed a fresh, inaccurate cookie is minted
+&gt; &gt; &gt; &gt; &gt;     in its place.
+&gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; This series preserves the shadow within zswap itself, without any new
+&gt; &gt; &gt; &gt; &gt; swap-table or swap-slot state. At writeback, instead of erasing the freed
+&gt; &gt; &gt; &gt; &gt; zswap entry, the captured shadow is parked in the zswap tree in its place,
+&gt; &gt; &gt; &gt; &gt; so it outlives the writeback buffer folio.
+&gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; Finally, the refault evaluation is moved out of the swap-cache allocator
+&gt; &gt; &gt; &gt; &gt; into the swap-in callers, so allocating the writeback buffer is no longer
+&gt; &gt; &gt; &gt; &gt; miscounted as a refault.
+&gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; I admittedly did not look at the individual patches yet, but this
+&gt; &gt; &gt; &gt; seems to be too invasive. I also wonder how this would interact with
+&gt; &gt; &gt; &gt; incoming vswap and swap tiering work. Seems like it would become a
+&gt; &gt; &gt; &gt; generic problem whenever we need to move a page between swap tiers, we
+&gt; &gt; &gt; &gt; have to allocate a folio in the swap cache, but we want to keep the
+&gt; &gt; &gt; &gt; shadow intact and avoid reactivation.
+&gt; &gt; &gt;
+&gt; &gt; &gt; Yep. We rely on swap cache as the synchronization point, so
+&gt; &gt; &gt; unfortunately it will be a problem for all form of backend transfer
+&gt; &gt; &gt; down the line.
+&gt; &gt; &gt;
+&gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; Seems like both problems can be fixed if we can teach the swap cache
+&gt; &gt; &gt; &gt; about a folio being added for paths other than swapin? Patch 1 reads
+&gt; &gt; &gt; &gt; like it does this, but seems like we still need patch 3 to keep the
+&gt; &gt; &gt; &gt; shadow alive inside zswap on writeback. I think patch 1 only moved the
+&gt; &gt; &gt; &gt; refault out of the swap cache but kept allocating a new shadow?
+&gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; I wonder if both problems can be tackled at once if we handle this
+&gt; &gt; &gt; &gt; within the swap cache, and if the implementation would be simpler.
+&gt; &gt; &gt;
+&gt; &gt; &gt; Porting this solution to vswap kind of gives you the generic solution
+&gt; &gt; &gt; that you&#x27;re interested in.
+&gt; &gt; &gt;
+&gt; &gt; &gt; In vswap world, we add a per-swap-cluster array for the backend. So
+&gt; &gt; &gt; instead of moving the shadow to the zswap tree during writeback, we
+&gt; &gt; &gt; will move the shadow to that array instead (and everything else in
+&gt; &gt; &gt; this patch series stay the same). That is plenty generic - it will
+&gt; &gt; &gt; work for all form of backend transfer mechanisms that rely on swap
+&gt; &gt; &gt; cache as the synchronization point.
+&gt; &gt; &gt;
+&gt; &gt; &gt; (I&#x27;m not sure if we&#x27;ll have enough tags in 32 bit systems though -
+&gt; &gt; &gt; might have to add a type field for that setup).
+&gt; &gt; &gt;
+&gt; &gt; &gt; So basically, this is another reason that you kind of need vswap for
+&gt; &gt; &gt; efficient and sound backend transfer :)
+&gt; &gt;
+&gt; &gt; I agree that vswap provides a better place for this, but I honestly
+&gt; &gt; don&#x27;t like shoving the shadow into the zswap entry in the meantime.
+&gt; &gt; Would this be cleaner / more generic if it&#x27;s done within the
+&gt; &gt; swapcache? We can always move it to vswap later as needed.
+&gt;
+&gt; What do you mean by &quot;within the swap cache&quot;? The swap table slot that
+&gt; used to hold the shadow now carries the swap cache folio, so we can&#x27;t
+&gt; really store it there. I guess we can tinker with the folio&#x27;s fields?
+&gt; Not sure if that&#x27;s cleaner though...
+
+Hmm yeah.. I honestly wonder if we should table this (patch 3
+specifically) until vswap lands. More motivation for landing vswap :P
+
+---
+
+On Wed, Dec 2, 2026 at 10:55 AM Chris Li &lt;chrisl@kernel.org&gt; wrote:
+&gt;
+&gt; On Wed, Dec 2, 2026 at 1:57 AM Alexandre Ghiti &lt;alexghiti@meta.com&gt; wrote:
+&gt; &gt;
+&gt; &gt; Hi Chris,
+&gt; &gt;
+&gt; &gt; On Wed, Dec 2, 2026 at 8:30 AM Chris Li &lt;chrisl@kernel.org&gt; wrote:
+&gt; &gt; &gt; &gt; I admittedly did not look at the individual patches yet, but this
+&gt; &gt; &gt; &gt; seems to be too invasive. I also wonder how this would interact with
+&gt; &gt; &gt; &gt; incoming vswap and swap tiering work. Seems like it would become a
+&gt; &gt; &gt; &gt; generic problem whenever we need to move a page between swap tiers, we
+&gt; &gt; &gt; &gt; have to allocate a folio in the swap cache, but we want to keep the
+&gt; &gt; &gt; &gt; shadow intact and avoid reactivation.
+&gt; &gt; &gt;
+&gt; &gt; &gt; I feel it is too invasive as well.
+&gt; &gt; &gt;
+&gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; Seems like both problems can be fixed if we can teach the swap cache
+&gt; &gt; &gt; &gt; about a folio being added for paths other than swapin? Patch 1 reads
+&gt; &gt; &gt;
+&gt; &gt; &gt; I am actually thinking the opposite. How about we avoid loading into
+&gt; &gt; &gt; the swap cache if it is not a page fault? The swap cache&#x27;s folio
+&gt; &gt; &gt; loading assumes it is for a page fault; there are other counter side
+&gt; &gt; &gt; effects as well as shadows. If we keep it that way. During writeback,
+&gt; &gt; &gt; let zswap load into a folio, mark the zswap entry as writing back, and
+&gt; &gt; &gt; submit it to the block layer. Then when the io completes. There are
+&gt; &gt; &gt; two case. If there is no page fault for this entry, free the zswap
+&gt; &gt; &gt; entry and you are done. If a page fault occurs, the page fault handler
+&gt; &gt; &gt; can notice this zswap entry is writing back. Serve the swap cache
+&gt; &gt; &gt; normally by installing a new folio into the swap cache, but don&#x27;t
+&gt; &gt; &gt; delete the zswap entry until the writeback completion callback. The
+&gt; &gt; &gt; data on the block device is outdated (useless).
+&gt; &gt; &gt; Do I miss any race condition with this approach?
+&gt; &gt; &gt;
+&gt; &gt; &gt; This fits into my original design where the swap cache is the top
+&gt; &gt; &gt; half, tightly coupled to the user page fault. Moving data between
+&gt; &gt; &gt; backends is at the bottom half of the swap entry.
+&gt; &gt;
+&gt; &gt; Nothing seems to prevent your approach: the races we (my llm and I,
+&gt; &gt; mostly my llm tbh) found (the slot freed and reused while the write is
+&gt; &gt; still in flight, a second write to the same slot after a fault,
+&gt; &gt; load/invalidate freeing an entry under writeback,  swapoff waiting for
+&gt; &gt; in-flight writes) can all be fixed.
+&gt;
+&gt; Thanks for checking and raising the swapoff case, that is a good
+&gt; point. I am thinking zswap writeback can just add a reference count to
+&gt; the swap entry for the writeback and release it when done. That
+&gt; ensures the swap entry will not be freed during writeback. Then most
+&gt; of the races you mention for swap entry shouldn&#x27;t need special
+&gt; handling.  Swap off is different, draining the page table is not going
+&gt; to free those swap count own by the write back. Because swapoff is
+&gt; very slow and writeback is very fast in comparison. Mark the swap
+&gt; device as not in use then wait for outstanding writes to complete
+&gt; before trying to unmap the swap entry, we should be good? Can you
+&gt; check on that?
+&gt;
+&gt; &gt;
+&gt; &gt; But wouldn&#x27;t that defeat the purpose of the swap cache as the
+&gt; &gt; synchronization layer? We would have to reimplement that
+&gt; &gt; synchronization inside zswap.
+&gt;
+&gt; Swap cache as a synchronization layer is designed for page fault
+&gt; synchronization, which is the tricky case to get right. That is why I
+&gt; don&#x27;t want unnecessary complexity in the swap cache. It still
+&gt; synchronizes page faults for the write back case, independently of the
+&gt; writeback itself. Zswap, or the swap tier layer needs to manage the
+&gt; writeback lifecycle anyway. In your original approach, when writeback
+&gt; finishes, it needs to install the previous shadow back.
+
+I think we still need to go through the swapcache to synchronize
+incoming page faults on the writeback page, otherwise we could end up
+with 2 copies of the page, right?
+
+---
+
+&gt; &gt; &gt; &gt; &gt; Yep. We rely on swap cache as the synchronization point, so
+&gt; &gt; &gt; &gt; &gt; unfortunately it will be a problem for all form of backend transfer
+&gt; &gt; &gt; &gt; &gt; down the line.
+&gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; &gt; Seems like both problems can be fixed if we can teach the swap cache
+&gt; &gt; &gt; &gt; &gt; &gt; about a folio being added for paths other than swapin? Patch 1 reads
+&gt; &gt; &gt; &gt; &gt; &gt; like it does this, but seems like we still need patch 3 to keep the
+&gt; &gt; &gt; &gt; &gt; &gt; shadow alive inside zswap on writeback. I think patch 1 only moved the
+&gt; &gt; &gt; &gt; &gt; &gt; refault out of the swap cache but kept allocating a new shadow?
+&gt;
+&gt; If you prefer, I can come up with a new variant of patch 1 that
+&gt; teaches swapcache about swapin and other paths so it does not wrongly
+&gt; count the refault during writeback.
+&gt;
+&gt; But patch 3 is still needed because otherwise a new shadow would be
+&gt; minted when the buffer is freed.
+
+My beef is actually with patch 3, because I don&#x27;t think carrying over
+the shadow belongs in zswap. How much improvement does patch 3 give us
+on top of 1+2?
+
+&gt; &gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; &gt; I wonder if both problems can be tackled at once if we handle this
+&gt; &gt; &gt; &gt; &gt; &gt; within the swap cache, and if the implementation would be simpler.
+&gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; Porting this solution to vswap kind of gives you the generic solution
+&gt; &gt; &gt; &gt; &gt; that you&#x27;re interested in.
+&gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; In vswap world, we add a per-swap-cluster array for the backend. So
+&gt; &gt; &gt; &gt; &gt; instead of moving the shadow to the zswap tree during writeback, we
+&gt; &gt; &gt; &gt; &gt; will move the shadow to that array instead (and everything else in
+&gt; &gt; &gt; &gt; &gt; this patch series stay the same). That is plenty generic - it will
+&gt; &gt; &gt; &gt; &gt; work for all form of backend transfer mechanisms that rely on swap
+&gt; &gt; &gt; &gt; &gt; cache as the synchronization point.
+&gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; (I&#x27;m not sure if we&#x27;ll have enough tags in 32 bit systems though -
+&gt; &gt; &gt; &gt; &gt; might have to add a type field for that setup).
+&gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; So basically, this is another reason that you kind of need vswap for
+&gt; &gt; &gt; &gt; &gt; efficient and sound backend transfer :)
+&gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; I agree that vswap provides a better place for this, but I honestly
+&gt; &gt; &gt; &gt; don&#x27;t like shoving the shadow into the zswap entry in the meantime.
+&gt; &gt; &gt; &gt; Would this be cleaner / more generic if it&#x27;s done within the
+&gt; &gt; &gt; &gt; swapcache? We can always move it to vswap later as needed.
+&gt; &gt; &gt;
+&gt; &gt; &gt; What do you mean by &quot;within the swap cache&quot;? The swap table slot that
+&gt; &gt; &gt; used to hold the shadow now carries the swap cache folio, so we can&#x27;t
+&gt; &gt; &gt; really store it there. I guess we can tinker with the folio&#x27;s fields?
+&gt; &gt; &gt; Not sure if that&#x27;s cleaner though...
+&gt; &gt;
+&gt; &gt; Hmm yeah.. I honestly wonder if we should table this (patch 3
+&gt; &gt; specifically) until vswap lands. More motivation for landing vswap :P
+&gt; &gt;
+&gt;
+&gt; Yes the virtual_table of vswap would be &quot;prettier&quot; (even though my llm
+&gt; and I did not find an easy way to use it during writeback @Nhat).
+&gt;
+&gt; But as Nhat said (and unless someone has a better idea), this is the
+&gt; only thing that would change with vswap, so it won&#x27;t make it easier to
+&gt; review.
+&gt;
+&gt; In addition, this fix then becomes totally un-backportable to stable
+&gt; releases (this bug has been present since 5.9).
+
+I am not sure if this is stable-worthy to be honest. It&#x27;s a
+performance thing and it has been a while, so I don&#x27;t think that&#x27;s an
+issue. Perhaps it doesn&#x27;t look much better on top of vswap, but I
+think maintaining the shadow when moving a page between swap backends
+at least fits better there conceptually.
+
+---
+
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; &gt; I wonder if both problems can be tackled at once if we handle this
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; &gt; within the swap cache, and if the implementation would be simpler.
+&gt; &gt; &gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; Porting this solution to vswap kind of gives you the generic solution
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; that you&#x27;re interested in.
+&gt; &gt; &gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; In vswap world, we add a per-swap-cluster array for the backend. So
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; instead of moving the shadow to the zswap tree during writeback, we
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; will move the shadow to that array instead (and everything else in
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; this patch series stay the same). That is plenty generic - it will
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; work for all form of backend transfer mechanisms that rely on swap
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; cache as the synchronization point.
+&gt; &gt; &gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; (I&#x27;m not sure if we&#x27;ll have enough tags in 32 bit systems though -
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; might have to add a type field for that setup).
+&gt; &gt; &gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; So basically, this is another reason that you kind of need vswap for
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; efficient and sound backend transfer :)
+&gt; &gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; &gt; I agree that vswap provides a better place for this, but I honestly
+&gt; &gt; &gt; &gt; &gt; &gt; don&#x27;t like shoving the shadow into the zswap entry in the meantime.
+&gt; &gt; &gt; &gt; &gt; &gt; Would this be cleaner / more generic if it&#x27;s done within the
+&gt; &gt; &gt; &gt; &gt; &gt; swapcache? We can always move it to vswap later as needed.
+&gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; What do you mean by &quot;within the swap cache&quot;? The swap table slot that
+&gt; &gt; &gt; &gt; &gt; used to hold the shadow now carries the swap cache folio, so we can&#x27;t
+&gt; &gt; &gt; &gt; &gt; really store it there. I guess we can tinker with the folio&#x27;s fields?
+&gt; &gt; &gt; &gt; &gt; Not sure if that&#x27;s cleaner though...
+&gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; Hmm yeah.. I honestly wonder if we should table this (patch 3
+&gt; &gt; &gt; &gt; specifically) until vswap lands. More motivation for landing vswap :P
+&gt; &gt; &gt; &gt;
+&gt; &gt; &gt;
+&gt; &gt; &gt; Yes the virtual_table of vswap would be &quot;prettier&quot; (even though my llm
+&gt; &gt; &gt; and I did not find an easy way to use it during writeback @Nhat).
+&gt; &gt; &gt;
+&gt; &gt; &gt; But as Nhat said (and unless someone has a better idea), this is the
+&gt; &gt; &gt; only thing that would change with vswap, so it won&#x27;t make it easier to
+&gt; &gt; &gt; review.
+&gt; &gt; &gt;
+&gt; &gt; &gt; In addition, this fix then becomes totally un-backportable to stable
+&gt; &gt; &gt; releases (this bug has been present since 5.9).
+&gt; &gt;
+&gt; &gt; I am not sure if this is stable-worthy to be honest. It&#x27;s a
+&gt; &gt; performance thing and it has been a while, so I don&#x27;t think that&#x27;s an
+&gt; &gt; issue. Perhaps it doesn&#x27;t look much better on top of vswap, but I
+&gt; &gt; think maintaining the shadow when moving a page between swap backends
+&gt; &gt; at least fits better there conceptually.
+&gt;
+&gt; Ok, I still need to go through Chris&#x27;s answers, but the plan so far is
+&gt; to send patch 1 (I&#x27;ll try to teach swapcache about writeback as you
+&gt; mentioned earlier)
+
+Not sure if that would be strictly better, it was just an idea, and
+the hope was mainly to get rid of patch 3 -- which I now realize is
+unrelated.
+
+&gt; on its own and rebase patches 2 and 3 on top of
+&gt; vswap for later.
+
+Thank you, and sorry if my response was disappointing.
+
+---
+
+On Wed, Dec 2, 2026 at 5:51 PM Chris Li &lt;chrisl@kernel.org&gt; wrote:
+&gt;
+&gt; On Wed, Dec 2, 2026 at 5:12 PM Yosry Ahmed &lt;yosry@kernel.org&gt; wrote:
+&gt; &gt;
+&gt; &gt; On Wed, Dec 2, 2026 at 10:55 AM Chris Li &lt;chrisl@kernel.org&gt; wrote:
+&gt; &gt; I think we still need to go through the swapcache to synchronize
+&gt; &gt; incoming page faults on the writeback page, otherwise we could end up
+&gt; &gt; with 2 copies of the page, right?
+&gt;
+&gt; The incoming page fault is still using the current swap cache part. So
+&gt; two page faults are fine there.  The write back is using a different
+&gt; folio not insert into the swap cache.  However the folio being written
+&gt; back is not visible to the process so that is fine. The page fault
+&gt; data will load from the zswap entry into the swap cache.
+
+What happens if they race?
+
+- Zswap starts writeback, allocates a folio *not* in the swap cache
+and swaps in into it. Assuming writeback won&#x27;t delete the entry from
+the xarray or free it as it does today.
+- A page fault happens on the same page, now the page fault allocates
+a new folio in the swap cache, and decompresses the compressed page
+again into it.
+
+Now we have two copies of the page in memory at the same time.
+Userspace mappings point at one and zswap writeback is swapping out
+another. You can&#x27;t have two folios pointing at the same swap slot, at
+least not without a lot of special casing, or having the writeback
+folio just written out directly to the swapfile without getting the
+slot first. The data can also get out of sync if the mapped folio is
+written to before the writeback folio is written out.
+
+Overall, I think it opens a large can of worms if we do not go through
+the swap cache. A lot of things can break.</pre>
 </details>
-<div class="reply-to-label">&#8627; replying to Alexandre Ghiti</div>
 <a href="https://lore.kernel.org/r/CAO9r8zNR+SGOEvLN6d6y7BHeK-MjzJxXqkSVV4UkAUwqo1ZbvQ@mail.gmail.com" target="_blank" rel="noopener" class="lore-link">View on lore &#8599;</a>
-<div class="review-comment-signals">Signals: concerns, requested changes</div>
+<div class="review-comment-signals">Signals: invasive, interact poorly</div>
 </div>
-<div class="thread-children">
-<div class="thread-node depth-1">
+</div>
+<div class="thread-node depth-0">
 <div class="review-comment">
 <div class="review-comment-header">
 <span class="review-author">Nhat Pham</span>
@@ -283,16 +726,59 @@ within the swap cache, and if the implementation would be simpler.</pre>
 <span class="badge" style="color:#856404;background:#fff3cd">Needs Work</span>
 <span class="analysis-source-badge" style="color:#004085;background:#cce5ff" title="Analysis source: LLM">LLM</span>
 </div>
-<div class="review-comment-text">Reviewer Nhat Pham noted that the patch&#x27;s solution to workingset refaults in zswap writeback will cause issues with other forms of backend transfers, as it relies on the swap cache as a synchronization point.
-
-Reviewer Nhat Pham suggested porting the solution to vswap, which would provide a generic solution by moving the shadow to a per-swap-cluster array instead of the zswap tree during writeback, and noted that this approach would work for all backend transfer mechanisms relying on swap cache as the synchronization point.</div>
+<div class="review-comment-text">Reviewer Nhat Pham expressed concerns that the patch series is too invasive and may interact poorly with incoming vswap and swap tiering work, suggesting that a generic solution could be found by teaching the swap cache about folios being added for paths other than swapin.</div>
 <details class="raw-body-toggle">
 <summary>Show original comment</summary>
-<pre class="raw-body-text">Yep. We rely on swap cache as the synchronization point, so
+<pre class="raw-body-text">On Tue, Dec 1, 2026 at 11:17 AM Yosry Ahmed &lt;yosry@kernel.org&gt; wrote:
+&gt;
+&gt; On Tue, Dec 1, 2026 at 9:57 AM Alexandre Ghiti &lt;alex@ghiti.fr&gt; wrote:
+&gt; &gt;
+&gt; &gt; When an anonymous folio is reclaimed, workingset_eviction() stores a
+&gt; &gt; &quot;shadow&quot; (the eviction cookie) in the swap slot so that a later swap-in
+&gt; &gt; can be recognised as a refault and, if the refault distance is short
+&gt; &gt; enough, the page can be re-activated. This is how anon workingset/refault
+&gt; &gt; detection has worked since commit aae466b0052e (&quot;mm/swap: implement
+&gt; &gt; workingset detection for anonymous LRU&quot;).
+&gt; &gt;
+&gt; &gt; zswap writeback breaks this in two independent ways:
+&gt; &gt;
+&gt; &gt;   - Over-count at writeback: the shrinker allocates a buffer folio in the
+&gt; &gt;     swap cache, and the allocation path counts that folio as a refault.
+&gt; &gt;
+&gt; &gt;   - Lost eviction cookie at reclaim: adding the buffer to the swap cache
+&gt; &gt;     overwrites the slot&#x27;s shadow, so the original cookie is lost; when the
+&gt; &gt;     buffer folio is finally reclaimed a fresh, inaccurate cookie is minted
+&gt; &gt;     in its place.
+&gt; &gt;
+&gt; &gt; This series preserves the shadow within zswap itself, without any new
+&gt; &gt; swap-table or swap-slot state. At writeback, instead of erasing the freed
+&gt; &gt; zswap entry, the captured shadow is parked in the zswap tree in its place,
+&gt; &gt; so it outlives the writeback buffer folio.
+&gt; &gt;
+&gt; &gt; Finally, the refault evaluation is moved out of the swap-cache allocator
+&gt; &gt; into the swap-in callers, so allocating the writeback buffer is no longer
+&gt; &gt; miscounted as a refault.
+&gt;
+&gt; I admittedly did not look at the individual patches yet, but this
+&gt; seems to be too invasive. I also wonder how this would interact with
+&gt; incoming vswap and swap tiering work. Seems like it would become a
+&gt; generic problem whenever we need to move a page between swap tiers, we
+&gt; have to allocate a folio in the swap cache, but we want to keep the
+&gt; shadow intact and avoid reactivation.
+
+Yep. We rely on swap cache as the synchronization point, so
 unfortunately it will be a problem for all form of backend transfer
 down the line.
 
----
+&gt;
+&gt; Seems like both problems can be fixed if we can teach the swap cache
+&gt; about a folio being added for paths other than swapin? Patch 1 reads
+&gt; like it does this, but seems like we still need patch 3 to keep the
+&gt; shadow alive inside zswap on writeback. I think patch 1 only moved the
+&gt; refault out of the swap cache but kept allocating a new shadow?
+&gt;
+&gt; I wonder if both problems can be tackled at once if we handle this
+&gt; within the swap cache, and if the implementation would be simpler.
 
 Porting this solution to vswap kind of gives you the generic solution
 that you&#x27;re interested in.
@@ -308,90 +794,152 @@ cache as the synchronization point.
 might have to add a type field for that setup).
 
 So basically, this is another reason that you kind of need vswap for
-efficient and sound backend transfer :)</pre>
-</details>
-<div class="reply-to-label">&#8627; replying to Yosry Ahmed</div>
-<a href="https://lore.kernel.org/r/CAKEwX=PmXNgxfaKSGD8NvpMx68pyvH5HU6cTKRKFXZh8nK6Yuw@mail.gmail.com" target="_blank" rel="noopener" class="lore-link">View on lore &#8599;</a>
-<div class="review-comment-signals">Signals: backend transfer, synchronization point, requested changes</div>
-</div>
-<div class="thread-children">
-<div class="thread-node depth-2">
-<div class="review-comment">
-<div class="review-comment-header">
-<span class="review-author">Yosry Ahmed</span>
-<a class="date-chip" href="../2026-12-01_ollama_llama3.1-8b.html" title="First appeared in report for 2026-12-01">2026-12-01</a>
-<span class="review-tag-badge">Reviewed-by</span>
-<span class="badge" style="color:#856404;background:#fff3cd">Needs Work</span>
-<span class="analysis-source-badge" style="color:#004085;background:#cce5ff" title="Analysis source: LLM">LLM</span>
-</div>
-<div class="review-comment-text">Reviewer Yosry Ahmed expressed concerns about the patch&#x27;s approach, suggesting that storing the shadow in the zswap entry is not ideal and proposing an alternative solution of doing it within the swapcache instead.</div>
-<details class="raw-body-toggle">
-<summary>Show original comment</summary>
-<pre class="raw-body-text">I agree that vswap provides a better place for this, but I honestly
-don&#x27;t like shoving the shadow into the zswap entry in the meantime.
-Would this be cleaner / more generic if it&#x27;s done within the
-swapcache? We can always move it to vswap later as needed.</pre>
-</details>
-<div class="reply-to-label">&#8627; replying to Nhat Pham</div>
-<a href="https://lore.kernel.org/r/CAO9r8zPqGhpkwXaWj4Odxf0Pd4aLpMEyctnGqYLerVbyjHU6LQ@mail.gmail.com" target="_blank" rel="noopener" class="lore-link">View on lore &#8599;</a>
-<div class="review-comment-signals">Signals: requested changes, alternative solution</div>
-</div>
-</div>
-<div class="thread-node depth-2">
-<div class="review-comment">
-<div class="review-comment-header">
-<span class="review-author">Yosry Ahmed</span>
-<a class="date-chip" href="../2026-12-01_ollama_llama3.1-8b.html" title="First appeared in report for 2026-12-01">2026-12-01</a>
-<span class="badge" style="color:#383d41;background:#e2e3e5">Neutral</span>
-<span class="analysis-source-badge" style="color:#004085;background:#cce5ff" title="Analysis source: LLM">LLM</span>
-</div>
-<div class="review-comment-text">Reviewer Yosry Ahmed suggested tabling patch 3 of the series, specifically the refault evaluation move out of the swap-cache allocator into the swap-in callers, until vswap lands.</div>
-<details class="raw-body-toggle">
-<summary>Show original comment</summary>
-<pre class="raw-body-text">Hmm yeah.. I honestly wonder if we should table this (patch 3
-specifically) until vswap lands. More motivation for landing vswap :P</pre>
-</details>
-<div class="reply-to-label">&#8627; replying to Nhat Pham</div>
-<a href="https://lore.kernel.org/r/CAO9r8zND4+r5WhixfvSfdYQ51GX+2m0G6E=e8Xf1nivvr91woQ@mail.gmail.com" target="_blank" rel="noopener" class="lore-link">View on lore &#8599;</a>
-<div class="review-comment-signals">Signals: NEEDS_WORK</div>
-</div>
-</div>
-</div>
-</div>
-<div class="thread-node depth-1">
-<div class="review-comment">
-<div class="review-comment-header">
-<span class="review-author">Nhat Pham</span>
-<a class="date-chip" href="../2026-12-01_ollama_llama3.1-8b.html" title="First appeared in report for 2026-12-01">2026-12-01</a>
-<span class="badge" style="color:#856404;background:#fff3cd">Needs Work</span>
-<span class="analysis-source-badge" style="color:#004085;background:#cce5ff" title="Analysis source: LLM">LLM</span>
-</div>
-<div class="review-comment-text">Reviewer Nhat Pham questioned the storage of the shadow within the swap cache, pointing out that the swap table slot is now occupied by the swap cache folio and suggesting modifying the folio&#x27;s fields as a potential solution.</div>
-<details class="raw-body-toggle">
-<summary>Show original comment</summary>
-<pre class="raw-body-text">What do you mean by &quot;within the swap cache&quot;? The swap table slot that
+efficient and sound backend transfer :)
+
+---
+
+On Tue, Dec 1, 2026 at 9:33 PM Yosry Ahmed &lt;yosry@kernel.org&gt; wrote:
+&gt;
+&gt; On Tue, Dec 1, 2026 at 7:33 PM Nhat Pham &lt;nphamcs@gmail.com&gt; wrote:
+&gt; &gt;
+&gt; &gt; On Tue, Dec 1, 2026 at 11:17 AM Yosry Ahmed &lt;yosry@kernel.org&gt; wrote:
+&gt; &gt; &gt;
+&gt; &gt; &gt; On Tue, Dec 1, 2026 at 9:57 AM Alexandre Ghiti &lt;alex@ghiti.fr&gt; wrote:
+&gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; When an anonymous folio is reclaimed, workingset_eviction() stores a
+&gt; &gt; &gt; &gt; &quot;shadow&quot; (the eviction cookie) in the swap slot so that a later swap-in
+&gt; &gt; &gt; &gt; can be recognised as a refault and, if the refault distance is short
+&gt; &gt; &gt; &gt; enough, the page can be re-activated. This is how anon workingset/refault
+&gt; &gt; &gt; &gt; detection has worked since commit aae466b0052e (&quot;mm/swap: implement
+&gt; &gt; &gt; &gt; workingset detection for anonymous LRU&quot;).
+&gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; zswap writeback breaks this in two independent ways:
+&gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt;   - Over-count at writeback: the shrinker allocates a buffer folio in the
+&gt; &gt; &gt; &gt;     swap cache, and the allocation path counts that folio as a refault.
+&gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt;   - Lost eviction cookie at reclaim: adding the buffer to the swap cache
+&gt; &gt; &gt; &gt;     overwrites the slot&#x27;s shadow, so the original cookie is lost; when the
+&gt; &gt; &gt; &gt;     buffer folio is finally reclaimed a fresh, inaccurate cookie is minted
+&gt; &gt; &gt; &gt;     in its place.
+&gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; This series preserves the shadow within zswap itself, without any new
+&gt; &gt; &gt; &gt; swap-table or swap-slot state. At writeback, instead of erasing the freed
+&gt; &gt; &gt; &gt; zswap entry, the captured shadow is parked in the zswap tree in its place,
+&gt; &gt; &gt; &gt; so it outlives the writeback buffer folio.
+&gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; Finally, the refault evaluation is moved out of the swap-cache allocator
+&gt; &gt; &gt; &gt; into the swap-in callers, so allocating the writeback buffer is no longer
+&gt; &gt; &gt; &gt; miscounted as a refault.
+&gt; &gt; &gt;
+&gt; &gt; &gt; I admittedly did not look at the individual patches yet, but this
+&gt; &gt; &gt; seems to be too invasive. I also wonder how this would interact with
+&gt; &gt; &gt; incoming vswap and swap tiering work. Seems like it would become a
+&gt; &gt; &gt; generic problem whenever we need to move a page between swap tiers, we
+&gt; &gt; &gt; have to allocate a folio in the swap cache, but we want to keep the
+&gt; &gt; &gt; shadow intact and avoid reactivation.
+&gt; &gt;
+&gt; &gt; Yep. We rely on swap cache as the synchronization point, so
+&gt; &gt; unfortunately it will be a problem for all form of backend transfer
+&gt; &gt; down the line.
+&gt; &gt;
+&gt; &gt; &gt;
+&gt; &gt; &gt; Seems like both problems can be fixed if we can teach the swap cache
+&gt; &gt; &gt; about a folio being added for paths other than swapin? Patch 1 reads
+&gt; &gt; &gt; like it does this, but seems like we still need patch 3 to keep the
+&gt; &gt; &gt; shadow alive inside zswap on writeback. I think patch 1 only moved the
+&gt; &gt; &gt; refault out of the swap cache but kept allocating a new shadow?
+&gt; &gt; &gt;
+&gt; &gt; &gt; I wonder if both problems can be tackled at once if we handle this
+&gt; &gt; &gt; within the swap cache, and if the implementation would be simpler.
+&gt; &gt;
+&gt; &gt; Porting this solution to vswap kind of gives you the generic solution
+&gt; &gt; that you&#x27;re interested in.
+&gt; &gt;
+&gt; &gt; In vswap world, we add a per-swap-cluster array for the backend. So
+&gt; &gt; instead of moving the shadow to the zswap tree during writeback, we
+&gt; &gt; will move the shadow to that array instead (and everything else in
+&gt; &gt; this patch series stay the same). That is plenty generic - it will
+&gt; &gt; work for all form of backend transfer mechanisms that rely on swap
+&gt; &gt; cache as the synchronization point.
+&gt; &gt;
+&gt; &gt; (I&#x27;m not sure if we&#x27;ll have enough tags in 32 bit systems though -
+&gt; &gt; might have to add a type field for that setup).
+&gt; &gt;
+&gt; &gt; So basically, this is another reason that you kind of need vswap for
+&gt; &gt; efficient and sound backend transfer :)
+&gt;
+&gt; I agree that vswap provides a better place for this, but I honestly
+&gt; don&#x27;t like shoving the shadow into the zswap entry in the meantime.
+&gt; Would this be cleaner / more generic if it&#x27;s done within the
+&gt; swapcache? We can always move it to vswap later as needed.
+
+What do you mean by &quot;within the swap cache&quot;? The swap table slot that
 used to hold the shadow now carries the swap cache folio, so we can&#x27;t
 really store it there. I guess we can tinker with the folio&#x27;s fields?
 Not sure if that&#x27;s cleaner though...</pre>
 </details>
-<div class="reply-to-label">&#8627; replying to Yosry Ahmed</div>
-<a href="https://lore.kernel.org/r/CAKEwX=PPfqKKDFUPSoxEqnbjywCJzXdNzUS8HcC7PgYVsHtM7g@mail.gmail.com" target="_blank" rel="noopener" class="lore-link">View on lore &#8599;</a>
-<div class="review-comment-signals">Signals: requested changes</div>
+<a href="https://lore.kernel.org/r/CAKEwX=PmXNgxfaKSGD8NvpMx68pyvH5HU6cTKRKFXZh8nK6Yuw@mail.gmail.com" target="_blank" rel="noopener" class="lore-link">View on lore &#8599;</a>
+<div class="review-comment-signals">Signals: concerns, interact poorly</div>
 </div>
 </div>
-<div class="thread-node depth-1">
+<div class="thread-node depth-0">
 <div class="review-comment">
 <div class="review-comment-header">
 <span class="review-author">Chris Li</span>
 <a class="date-chip" href="../2026-12-01_ollama_llama3.1-8b.html" title="First appeared in report for 2026-12-01">2026-12-01</a>
+<span class="inline-review-badge">Inline Review</span>
 <span class="review-tag-badge">Reviewed-by</span>
 <span class="badge" style="color:#856404;background:#fff3cd">Needs Work</span>
 <span class="analysis-source-badge" style="color:#004085;background:#cce5ff" title="Analysis source: LLM">LLM</span>
 </div>
-<div class="review-comment-text">Reviewer Chris Li suggested avoiding loading into the swap cache if it&#x27;s not a page fault, proposing an alternative approach where zswap loads into a folio during writeback and marks the entry as writing back, then submits it to the block layer. He asked about potential race conditions with this approach.</div>
+<div class="review-comment-text">Reviewer Chris Li expressed concerns that the patch is too invasive and may interact poorly with incoming vswap and swap tiering work. He suggested an alternative approach where zswap loads into a folio during writeback, marks the entry as writing back, and submits it to the block layer, handling two cases: freeing the entry if no page fault occurs or serving the swap cache normally if a page fault happens.</div>
 <details class="raw-body-toggle">
 <summary>Show original comment</summary>
-<pre class="raw-body-text">I am actually thinking the opposite. How about we avoid loading into
+<pre class="raw-body-text">On Tue, Dec 1, 2026 at 10:17 AM Yosry Ahmed &lt;yosry@kernel.org&gt; wrote:
+&gt;
+&gt; On Tue, Dec 1, 2026 at 9:57 AM Alexandre Ghiti &lt;alex@ghiti.fr&gt; wrote:
+&gt; &gt;
+&gt; &gt; When an anonymous folio is reclaimed, workingset_eviction() stores a
+&gt; &gt; &quot;shadow&quot; (the eviction cookie) in the swap slot so that a later swap-in
+&gt; &gt; can be recognised as a refault and, if the refault distance is short
+&gt; &gt; enough, the page can be re-activated. This is how anon workingset/refault
+&gt; &gt; detection has worked since commit aae466b0052e (&quot;mm/swap: implement
+&gt; &gt; workingset detection for anonymous LRU&quot;).
+&gt; &gt;
+&gt; &gt; zswap writeback breaks this in two independent ways:
+&gt; &gt;
+&gt; &gt;   - Over-count at writeback: the shrinker allocates a buffer folio in the
+&gt; &gt;     swap cache, and the allocation path counts that folio as a refault.
+&gt; &gt;
+&gt; &gt;   - Lost eviction cookie at reclaim: adding the buffer to the swap cache
+&gt; &gt;     overwrites the slot&#x27;s shadow, so the original cookie is lost; when the
+&gt; &gt;     buffer folio is finally reclaimed a fresh, inaccurate cookie is minted
+&gt; &gt;     in its place.
+&gt; &gt;
+&gt; &gt; This series preserves the shadow within zswap itself, without any new
+&gt; &gt; swap-table or swap-slot state. At writeback, instead of erasing the freed
+&gt; &gt; zswap entry, the captured shadow is parked in the zswap tree in its place,
+&gt; &gt; so it outlives the writeback buffer folio.
+&gt; &gt;
+&gt; &gt; Finally, the refault evaluation is moved out of the swap-cache allocator
+&gt; &gt; into the swap-in callers, so allocating the writeback buffer is no longer
+&gt; &gt; miscounted as a refault.
+&gt;
+&gt; I admittedly did not look at the individual patches yet, but this
+&gt; seems to be too invasive. I also wonder how this would interact with
+&gt; incoming vswap and swap tiering work. Seems like it would become a
+&gt; generic problem whenever we need to move a page between swap tiers, we
+&gt; have to allocate a folio in the swap cache, but we want to keep the
+&gt; shadow intact and avoid reactivation.
+
+I feel it is too invasive as well.
+
+&gt;
+&gt; Seems like both problems can be fixed if we can teach the swap cache
+&gt; about a folio being added for paths other than swapin? Patch 1 reads
+
+I am actually thinking the opposite. How about we avoid loading into
 the swap cache if it is not a page fault? The swap cache&#x27;s folio
 loading assumes it is for a page fault; there are other counter side
 effects as well as shadows. If we keep it that way. During writeback,
@@ -409,123 +957,60 @@ This fits into my original design where the swap cache is the top
 half, tightly coupled to the user page fault. Moving data between
 backends is at the bottom half of the swap entry.
 
-Chris</pre>
-</details>
-<div class="reply-to-label">&#8627; replying to Yosry Ahmed</div>
-<a href="https://lore.kernel.org/r/CACePvbWLoSo5d4XuEavM2_oeuPfy5whs6v6=j3tT-pGOgOQd8g@mail.gmail.com" target="_blank" rel="noopener" class="lore-link">View on lore &#8599;</a>
-<div class="review-comment-signals">Signals: requested changes</div>
-</div>
-</div>
-<div class="thread-node depth-1">
-<div class="review-comment">
-<div class="review-comment-header">
-<span class="review-author">Chris Li</span>
-<a class="date-chip" href="../2026-12-02_ollama_llama3.1-8b.html" title="First appeared in report for 2026-12-02">2026-12-02</a>
-<span class="badge" style="color:#383d41;background:#e2e3e5">Neutral</span>
-<span class="analysis-source-badge" style="color:#004085;background:#cce5ff" title="Analysis source: LLM">LLM</span>
-</div>
-<div class="review-comment-text">Reviewer Chris Li noted that the writeback path uses a different folio not inserted into the swap cache, but the page fault data will load from the zswap entry into the swap cache.</div>
-<details class="raw-body-toggle">
-<summary>Show original comment</summary>
-<pre class="raw-body-text">The incoming page fault is still using the current swap cache part. So
-two page faults are fine there.  The write back is using a different
-folio not insert into the swap cache.  However the folio being written
-back is not visible to the process so that is fine. The page fault
-data will load from the zswap entry into the swap cache.
+Chris
 
-Chris</pre>
-</details>
-<div class="reply-to-label">&#8627; replying to Yosry Ahmed</div>
-<a href="https://lore.kernel.org/r/CACePvbUcTFT0t7nTQ=-RzRQe63Ro9o=qPFwxh=RorDjBaaKRJw@mail.gmail.com" target="_blank" rel="noopener" class="lore-link">View on lore &#8599;</a>
-<div class="review-comment-signals">Signals: clarification, additional context</div>
-</div>
-<div class="thread-children">
-<div class="thread-node depth-2">
-<div class="review-comment">
-<div class="review-comment-header">
-<span class="review-author">Yosry Ahmed</span>
-<a class="date-chip" href="../2026-12-02_ollama_llama3.1-8b.html" title="First appeared in report for 2026-12-02">2026-12-02</a>
-<span class="review-tag-badge">Reviewed-by</span>
-<span class="badge" style="color:#856404;background:#fff3cd">Needs Work</span>
-<span class="analysis-source-badge" style="color:#004085;background:#cce5ff" title="Analysis source: LLM">LLM</span>
-</div>
-<div class="review-comment-text">Reviewer Yosry Ahmed noted that without synchronizing incoming page faults through the swapcache, there is a risk of having two copies of the same page.</div>
-<details class="raw-body-toggle">
-<summary>Show original comment</summary>
-<pre class="raw-body-text">I think we still need to go through the swapcache to synchronize
-incoming page faults on the writeback page, otherwise we could end up
-with 2 copies of the page, right?</pre>
-</details>
-<div class="reply-to-label">&#8627; replying to Chris Li</div>
-<a href="https://lore.kernel.org/r/CAO9r8zOPN4-yxxKKcqB6ArFtS=LRbKfTfZMWv87jKA+wFHMBjA@mail.gmail.com" target="_blank" rel="noopener" class="lore-link">View on lore &#8599;</a>
-<div class="review-comment-signals">Signals: risk of data inconsistency, potential for duplicate pages</div>
-</div>
-<div class="thread-children">
-<div class="thread-node depth-3" id="2026-12-02">
-<div class="review-comment">
-<div class="review-comment-header">
-<span class="review-author">Alexandre Ghiti</span>
-<a class="date-chip" href="../2026-12-02_ollama_llama3.1-8b.html" title="First appeared in report for 2026-12-02">2026-12-02</a>
-<span class="review-tag-badge">Reviewed-by</span>
-<span class="badge" style="color:#856404;background:#fff3cd">Needs Work</span>
-<span class="analysis-source-badge" style="color:#004085;background:#cce5ff" title="Analysis source: LLM">LLM</span>
-</div>
-<div class="review-comment-text">Reviewer noted that the patch does not handle the case where a writeback buffer is refaulted and then activated, which can lead to incorrect workingset counters.
-
-Reviewer suggested an alternative approach for patch 1, teaching swapcache about swapin and other paths to avoid miscounting refaults during writeback, but noted that patch 3 is still necessary to prevent a new shadow from being minted when the buffer is freed.
-
-Reviewer expressed concern that the patch&#x27;s fix is not backportable to stable releases, citing that the bug has been present since Linux 5.9.</div>
-<details class="raw-body-toggle">
-<summary>Show original comment</summary>
-<pre class="raw-body-text">Hi Yosry, Nhat,
-
-On Wed, Dec 2, 2026 at 5:59 AM Yosry Ahmed &lt;yosry@kernel.org&gt; wrote:
+&gt; like it does this, but seems like we still need patch 3 to keep the
+&gt; shadow alive inside zswap on writeback. I think patch 1 only moved the
+&gt; refault out of the swap cache but kept allocating a new shadow?
+&gt;
+&gt; I wonder if both problems can be tackled at once if we handle this
+&gt; within the swap cache, and if the implementation would be simpler.
 
 ---
 
-If you prefer, I can come up with a new variant of patch 1 that
-teaches swapcache about swapin and other paths so it does not wrongly
-count the refault during writeback.
+On Wed, Dec 2, 2026 at 1:57 AM Alexandre Ghiti &lt;alexghiti@meta.com&gt; wrote:
+&gt;
+&gt; Hi Chris,
+&gt;
+&gt; On Wed, Dec 2, 2026 at 8:30 AM Chris Li &lt;chrisl@kernel.org&gt; wrote:
+&gt; &gt; &gt; I admittedly did not look at the individual patches yet, but this
+&gt; &gt; &gt; seems to be too invasive. I also wonder how this would interact with
+&gt; &gt; &gt; incoming vswap and swap tiering work. Seems like it would become a
+&gt; &gt; &gt; generic problem whenever we need to move a page between swap tiers, we
+&gt; &gt; &gt; have to allocate a folio in the swap cache, but we want to keep the
+&gt; &gt; &gt; shadow intact and avoid reactivation.
+&gt; &gt;
+&gt; &gt; I feel it is too invasive as well.
+&gt; &gt;
+&gt; &gt; &gt;
+&gt; &gt; &gt; Seems like both problems can be fixed if we can teach the swap cache
+&gt; &gt; &gt; about a folio being added for paths other than swapin? Patch 1 reads
+&gt; &gt;
+&gt; &gt; I am actually thinking the opposite. How about we avoid loading into
+&gt; &gt; the swap cache if it is not a page fault? The swap cache&#x27;s folio
+&gt; &gt; loading assumes it is for a page fault; there are other counter side
+&gt; &gt; effects as well as shadows. If we keep it that way. During writeback,
+&gt; &gt; let zswap load into a folio, mark the zswap entry as writing back, and
+&gt; &gt; submit it to the block layer. Then when the io completes. There are
+&gt; &gt; two case. If there is no page fault for this entry, free the zswap
+&gt; &gt; entry and you are done. If a page fault occurs, the page fault handler
+&gt; &gt; can notice this zswap entry is writing back. Serve the swap cache
+&gt; &gt; normally by installing a new folio into the swap cache, but don&#x27;t
+&gt; &gt; delete the zswap entry until the writeback completion callback. The
+&gt; &gt; data on the block device is outdated (useless).
+&gt; &gt; Do I miss any race condition with this approach?
+&gt; &gt;
+&gt; &gt; This fits into my original design where the swap cache is the top
+&gt; &gt; half, tightly coupled to the user page fault. Moving data between
+&gt; &gt; backends is at the bottom half of the swap entry.
+&gt;
+&gt; Nothing seems to prevent your approach: the races we (my llm and I,
+&gt; mostly my llm tbh) found (the slot freed and reused while the write is
+&gt; still in flight, a second write to the same slot after a fault,
+&gt; load/invalidate freeing an entry under writeback,  swapoff waiting for
+&gt; in-flight writes) can all be fixed.
 
-But patch 3 is still needed because otherwise a new shadow would be
-minted when the buffer is freed.
-
----
-
-Yes the virtual_table of vswap would be &quot;prettier&quot; (even though my llm
-and I did not find an easy way to use it during writeback @Nhat).
-
-But as Nhat said (and unless someone has a better idea), this is the
-only thing that would change with vswap, so it won&#x27;t make it easier to
-review.
-
-In addition, this fix then becomes totally un-backportable to stable
-releases (this bug has been present since 5.9).
-
-Thanks for the quick feedback though,
-
-Alex</pre>
-</details>
-<div class="reply-to-label">&#8627; replying to Yosry Ahmed</div>
-<a href="https://lore.kernel.org/r/CAEmasaV911ikTVF2Tx1y8Rkd1Ewk5v9o4gri5mB+dpJgahy6gg@mail.gmail.com" target="_blank" rel="noopener" class="lore-link">View on lore &#8599;</a>
-<div class="review-comment-signals">Signals: requested changes, alternative approach, patch 3 is still needed</div>
-</div>
-<div class="thread-children">
-<div class="thread-node depth-4">
-<div class="review-comment">
-<div class="review-comment-header">
-<span class="review-author">Chris Li</span>
-<a class="date-chip" href="../2026-12-02_ollama_llama3.1-8b.html" title="First appeared in report for 2026-12-02">2026-12-02</a>
-<span class="review-tag-badge">Reviewed-by</span>
-<span class="badge" style="color:#856404;background:#fff3cd">Needs Work</span>
-<span class="analysis-source-badge" style="color:#004085;background:#cce5ff" title="Analysis source: LLM">LLM</span>
-</div>
-<div class="review-comment-text">Reviewer Chris Li suggested using a reference count on the swap entry during zswap writeback to prevent it from being freed prematurely, and proposed handling the swapoff case by marking the swap device as not in use and waiting for outstanding writes to complete before unmaping the swap entry.
-
-Reviewer Chris Li expressed concerns about introducing unnecessary complexity in the swap cache, specifically regarding page fault synchronization for the writeback case, and suggested keeping the swap cache off the writeback path to simplify and optimize the overall design.</div>
-<details class="raw-body-toggle">
-<summary>Show original comment</summary>
-<pre class="raw-body-text">Thanks for checking and raising the swapoff case, that is a good
+Thanks for checking and raising the swapoff case, that is a good
 point. I am thinking zswap writeback can just add a reference count to
 the swap entry for the writeback and release it when done. That
 ensures the swap entry will not be freed during writeback. Then most
@@ -537,7 +1022,10 @@ device as not in use then wait for outstanding writes to complete
 before trying to unmap the swap entry, we should be good? Can you
 check on that?
 
----
+&gt;
+&gt; But wouldn&#x27;t that defeat the purpose of the swap cache as the
+&gt; synchronization layer? We would have to reimplement that
+&gt; synchronization inside zswap.
 
 Swap cache as a synchronization layer is designed for page fault
 synchronization, which is the tricky case to get right. That is why I
@@ -554,32 +1042,504 @@ wear.
 I argue that keeping the swap cache off the writeback path might be
 simpler and more optimal overall.
 
+Chris
+
+---
+
+On Wed, Dec 2, 2026 at 5:12 PM Yosry Ahmed &lt;yosry@kernel.org&gt; wrote:
+&gt;
+&gt; On Wed, Dec 2, 2026 at 10:55 AM Chris Li &lt;chrisl@kernel.org&gt; wrote:
+&gt; I think we still need to go through the swapcache to synchronize
+&gt; incoming page faults on the writeback page, otherwise we could end up
+&gt; with 2 copies of the page, right?
+
+The incoming page fault is still using the current swap cache part. So
+two page faults are fine there.  The write back is using a different
+folio not insert into the swap cache.  However the folio being written
+back is not visible to the process so that is fine. The page fault
+data will load from the zswap entry into the swap cache.
+
+Chris
+
+---
+
+On Thu, Dec 3, 2026 at 6:25 AM Alexandre Ghiti &lt;alexghiti@meta.com&gt; wrote:
+&gt;
+&gt; Hi Chris,
+&gt;
+&gt; On Wed, Dec 2, 2026 at 7:55 PM Chris Li &lt;chrisl@kernel.org&gt; wrote:
+&gt; &gt;
+&gt; &gt; &gt;
+&gt; &gt; On Wed, Dec 2, 2026 at 1:57 AM Alexandre Ghiti &lt;alexghiti@meta.com&gt; wrote:
+&gt; &gt; &gt;
+&gt; &gt; &gt; Hi Chris,
+&gt; &gt; &gt;
+&gt; &gt; &gt; On Wed, Dec 2, 2026 at 8:30 AM Chris Li &lt;chrisl@kernel.org&gt; wrote:
+&gt; &gt; &gt; &gt; &gt; I admittedly did not look at the individual patches yet, but this
+&gt; &gt; &gt; &gt; &gt; seems to be too invasive. I also wonder how this would interact with
+&gt; &gt; &gt; &gt; &gt; incoming vswap and swap tiering work. Seems like it would become a
+&gt; &gt; &gt; &gt; &gt; generic problem whenever we need to move a page between swap tiers, we
+&gt; &gt; &gt; &gt; &gt; have to allocate a folio in the swap cache, but we want to keep the
+&gt; &gt; &gt; &gt; &gt; shadow intact and avoid reactivation.
+&gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; I feel it is too invasive as well.
+&gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; Seems like both problems can be fixed if we can teach the swap cache
+&gt; &gt; &gt; &gt; &gt; about a folio being added for paths other than swapin? Patch 1 reads
+&gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; I am actually thinking the opposite. How about we avoid loading into
+&gt; &gt; &gt; &gt; the swap cache if it is not a page fault? The swap cache&#x27;s folio
+&gt; &gt; &gt; &gt; loading assumes it is for a page fault; there are other counter side
+&gt; &gt; &gt; &gt; effects as well as shadows. If we keep it that way. During writeback,
+&gt; &gt; &gt; &gt; let zswap load into a folio, mark the zswap entry as writing back, and
+&gt; &gt; &gt; &gt; submit it to the block layer. Then when the io completes. There are
+&gt; &gt; &gt; &gt; two case. If there is no page fault for this entry, free the zswap
+&gt; &gt; &gt; &gt; entry and you are done. If a page fault occurs, the page fault handler
+&gt; &gt; &gt; &gt; can notice this zswap entry is writing back. Serve the swap cache
+&gt; &gt; &gt; &gt; normally by installing a new folio into the swap cache, but don&#x27;t
+&gt; &gt; &gt; &gt; delete the zswap entry until the writeback completion callback. The
+&gt; &gt; &gt; &gt; data on the block device is outdated (useless).
+&gt; &gt; &gt; &gt; Do I miss any race condition with this approach?
+&gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; This fits into my original design where the swap cache is the top
+&gt; &gt; &gt; &gt; half, tightly coupled to the user page fault. Moving data between
+&gt; &gt; &gt; &gt; backends is at the bottom half of the swap entry.
+&gt; &gt; &gt;
+&gt; &gt; &gt; Nothing seems to prevent your approach: the races we (my llm and I,
+&gt; &gt; &gt; mostly my llm tbh) found (the slot freed and reused while the write is
+&gt; &gt; &gt; still in flight, a second write to the same slot after a fault,
+&gt; &gt; &gt; load/invalidate freeing an entry under writeback,  swapoff waiting for
+&gt; &gt; &gt; in-flight writes) can all be fixed.
+&gt; &gt;
+&gt; &gt; Thanks for checking and raising the swapoff case, that is a good
+&gt; &gt; point. I am thinking zswap writeback can just add a reference count to
+&gt; &gt; the swap entry for the writeback and release it when done. That
+&gt; &gt; ensures the swap entry will not be freed during writeback. Then most
+&gt; &gt; of the races you mention for swap entry shouldn&#x27;t need special
+&gt; &gt; handling.  Swap off is different, draining the page table is not going
+&gt; &gt; to free those swap count own by the write back. Because swapoff is
+&gt; &gt; very slow and writeback is very fast in comparison. Mark the swap
+&gt; &gt; device as not in use then wait for outstanding writes to complete
+&gt; &gt; before trying to unmap the swap entry, we should be good? Can you
+&gt; &gt; check on that?
+&gt;
+&gt; I prototyped your approach with my favourite llm to see what it takes,
+&gt; and three things stand out:
+
+Thank you so much for trying it out. I really appriciat that. It is
+just some idea or intuition I have. Thanks for validating it and
+catching the fallouts.
+&gt;
+&gt; - the zswap entry has to stay until the write completes, so every
+&gt; writeback now holds both the compressed and the decompressed data at
+&gt; the same time. Since writeback is called under memory pressure, this
+&gt; is to me the major negative point.
+
+That is a valid point; thanks for raising it.  It is addressable by
+setting aside some writeback buffer space up front. BTW, this benefits
+the previous approach as well (see below).
+
+It is less of an issue than it appears because:
+
+First of all, with the previous approach, even when you free the
+zsmalloc entry. The memory is likely not immediately returned to the
+system during the writeback window. Zsmalloc manages compressed data
+in size classes; it will likely share the size class buffer with other
+data still occupying the page, meaning the memory isn&#x27;t immediately
+returned to the system (fragmentation in the zsmalloc pool)
+
+Secondly, the write windows is pretty small; after it, the compressed
+memory in zswap is freed with the zswap entry.
+
+Third, one more reason to write compressed data instead :-)
+
+&gt; - struct zswap_entry needs a refcount (a racing swapin must not
+&gt; decompress from an entry the completion frees) which makes the struct
+&gt; grows from 48 to 56 bytes
+
+The write back refcount can have a max value of one or two, right? Can
+we use some atomic bits that fit into the padding area of the existing
+zswap entry without increasing the zswap entry size? Current zswap
+struct has:
+        unsigned int length;
+        bool referenced;
+        u8 pool_idx;
+There should be room to fit a u8 for bit addressing.
+
+&gt; - the swap count taken by the writeback conflicts with exclusive swap PTEs.
+
+That is a real issue. Again, thanks for catching it. If we use the
+zswap refcount, can we count that instead of bumping up the swap
+count? As long as the zswap entry isn&#x27;t freed, it can still hold the
+swap entry count from dropping to zero, right? I can use some help
+validating that.
+
+&gt;
+&gt; Regarding swapoff, your idea works: stop new writebacks to the device
+&gt; and wait for the in-flight ones before try_to_unuse(), otherwise
+&gt; try_to_unuse() finds nothing in the swap cache to wait on and keeps
+&gt; retrying.
+
+Thanks for confirming.
+
+&gt;
+&gt; Is this something we want to pursue? I can spend some time cleaning up
+&gt; the prototype (my LLM wrote most of it) and post it as an RFC.
+
+Yes please. Let&#x27;s address other concerns at a high level first before
+diving into the patches. I think over all this is simpler and more
+future-proof when we move to writing compressed data.
+
+Chris
+
+&gt;
+&gt; Thanks,
+&gt;
+&gt; Alex
+&gt;
+&gt; &gt;
+&gt; &gt; &gt;
+&gt; &gt; &gt; But wouldn&#x27;t that defeat the purpose of the swap cache as the
+&gt; &gt; &gt; synchronization layer? We would have to reimplement that
+&gt; &gt; &gt; synchronization inside zswap.
+&gt; &gt;
+&gt; &gt; Swap cache as a synchronization layer is designed for page fault
+&gt; &gt; synchronization, which is the tricky case to get right. That is why I
+&gt; &gt; don&#x27;t want unnecessary complexity in the swap cache. It still
+&gt; &gt; synchronizes page faults for the write back case, independently of the
+&gt; &gt; writeback itself. Zswap, or the swap tier layer needs to manage the
+&gt; &gt; writeback lifecycle anyway. In your original approach, when writeback
+&gt; &gt; finishes, it needs to install the previous shadow back.
+&gt; &gt;
+&gt; &gt; Another point is to consider more advanced writeback, such as writing
+&gt; &gt; back compressed data. In that case it shouldn&#x27;t need to touch the swap
+&gt; &gt; cache at all. That is a very useful feature because it reduces SSD
+&gt; &gt; wear.
+&gt; &gt; I argue that keeping the swap cache off the writeback path might be
+&gt; &gt; simpler and more optimal overall.
+&gt; &gt;
+&gt; &gt; Chris
+
+---
+
+On Thu, Dec 3, 2026 at 8:23 AM Yosry Ahmed &lt;yosry@kernel.org&gt; wrote:
+&gt;
+&gt; On Wed, Dec 2, 2026 at 5:51 PM Chris Li &lt;chrisl@kernel.org&gt; wrote:
+&gt; &gt;
+&gt; &gt; On Wed, Dec 2, 2026 at 5:12 PM Yosry Ahmed &lt;yosry@kernel.org&gt; wrote:
+&gt; &gt; &gt;
+&gt; &gt; &gt; On Wed, Dec 2, 2026 at 10:55 AM Chris Li &lt;chrisl@kernel.org&gt; wrote:
+&gt; &gt; &gt; I think we still need to go through the swapcache to synchronize
+&gt; &gt; &gt; incoming page faults on the writeback page, otherwise we could end up
+&gt; &gt; &gt; with 2 copies of the page, right?
+&gt; &gt;
+&gt; &gt; The incoming page fault is still using the current swap cache part. So
+&gt; &gt; two page faults are fine there.  The write back is using a different
+&gt; &gt; folio not insert into the swap cache.  However the folio being written
+&gt; &gt; back is not visible to the process so that is fine. The page fault
+&gt; &gt; data will load from the zswap entry into the swap cache.
+&gt;
+&gt; What happens if they race?
+&gt;
+&gt; - Zswap starts writeback, allocates a folio *not* in the swap cache
+&gt; and swaps in into it. Assuming writeback won&#x27;t delete the entry from
+&gt; the xarray or free it as it does today.
+Ack.
+
+&gt; - A page fault happens on the same page, now the page fault allocates
+&gt; a new folio in the swap cache, and decompresses the compressed page
+&gt; again into it.
+Ack.
+
+&gt;
+&gt; Now we have two copies of the page in memory at the same time.
+
+Ack.
+
+&gt; Userspace mappings point at one and zswap writeback is swapping out
+&gt; another. You can&#x27;t have two folios pointing at the same swap slot, at
+
+The folio being written back can be considered a bounce buffer
+belonging to the block device side, it has nothing to do with the
+upper part of swap, PTE etc.
+
+&gt; least not without a lot of special casing, or having the writeback
+&gt; folio just written out directly to the swapfile without getting the
+&gt; slot first. The data can also get out of sync if the mapped folio is
+&gt; written to before the writeback folio is written out.
+
+That is the one byte refcount in the zswap entry we are discussing in
+the other email. We can use some exploration to see exactly how bad
+the change is; now, with LLMs doing most of the heavy lifting of
+validation.
+
+&gt; Overall, I think it opens a large can of worms if we do not go through
+&gt; the swap cache. A lot of things can break.
+
+Think about writing the compressed data to drive case. It is the same
+set of complexity you need to deal with any way.
+
+Chris
+
+---
+
+On Thu, Dec 3, 2026 at 8:25 AM Yosry Ahmed &lt;yosry@kernel.org&gt; wrote:
+&gt;
+&gt; &gt; &gt; Thanks for checking and raising the swapoff case, that is a good
+&gt; &gt; &gt; point. I am thinking zswap writeback can just add a reference count to
+&gt; &gt; &gt; the swap entry for the writeback and release it when done. That
+&gt; &gt; &gt; ensures the swap entry will not be freed during writeback. Then most
+&gt; &gt; &gt; of the races you mention for swap entry shouldn&#x27;t need special
+&gt; &gt; &gt; handling.  Swap off is different, draining the page table is not going
+&gt; &gt; &gt; to free those swap count own by the write back. Because swapoff is
+&gt; &gt; &gt; very slow and writeback is very fast in comparison. Mark the swap
+&gt; &gt; &gt; device as not in use then wait for outstanding writes to complete
+&gt; &gt; &gt; before trying to unmap the swap entry, we should be good? Can you
+&gt; &gt; &gt; check on that?
+&gt; &gt;
+&gt; &gt; I prototyped your approach with my favourite llm to see what it takes,
+&gt; &gt; and three things stand out:
+&gt; &gt;
+&gt; &gt; - the zswap entry has to stay until the write completes, so every
+&gt; &gt; writeback now holds both the compressed and the decompressed data at
+&gt; &gt; the same time. Since writeback is called under memory pressure, this
+&gt; &gt; is to me the major negative point.
+&gt; &gt; - struct zswap_entry needs a refcount (a racing swapin must not
+&gt; &gt; decompress from an entry the completion frees) which makes the struct
+&gt; &gt; grows from 48 to 56 bytes
+&gt;
+&gt; Increasing the size of zswap_entry has to have a *very* strong reason
+&gt; behind it. 8 extra bytes is 0.2% of the uncompressed size of pages in
+&gt; zswap. If pages compress 3x, that&#x27;s an extra 0.6% memory overhead on
+&gt; the compressed pool, which could be gigabytes of memory on a large
+&gt; host.
+
+First of all, it is likely we don&#x27;t need to bump the zswap entry size.
+
+Previously, I suggested reducing the zswap entry size -8 by indexing
+the pool handle or something similar. The idea is being pursued by
+someone else but the review got stalled. So if you want to save space
+there are other low-hanging fruit opportunities.
+
+Chrus
+
+---
+
+On Thu, Dec 3, 2026 at 9:01 AM Yosry Ahmed &lt;yosry@kernel.org&gt; wrote:
+&gt; &gt; Previously, I suggested reducing the zswap entry size -8 by indexing
+&gt; &gt; the pool handle or something similar. The idea is being pursued by
+&gt; &gt; someone else but the review got stalled. So if you want to save space
+&gt; &gt; there are other low-hanging fruit opportunities.
+&gt;
+&gt; That was not stalled, it is already merged :)
+
+Oh, wow. That is great news. I somehow got the WRONG impression that
+it was given up.
+
 Chris</pre>
 </details>
-<div class="reply-to-label">&#8627; replying to Alexandre Ghiti</div>
-<a href="https://lore.kernel.org/r/CACePvbWhyeromPDiyy6dL=O0P7RyY-sg+eTXTrstBt4fpdQHOg@mail.gmail.com" target="_blank" rel="noopener" class="lore-link">View on lore &#8599;</a>
-<div class="review-comment-signals">Signals: requested changes, introducing unnecessary complexity, simpler and more optimal</div>
+<a href="https://lore.kernel.org/r/CACePvbWLoSo5d4XuEavM2_oeuPfy5whs6v6=j3tT-pGOgOQd8g@mail.gmail.com" target="_blank" rel="noopener" class="lore-link">View on lore &#8599;</a>
+<div class="review-comment-signals">Signals: invasive, interact poorly</div>
 </div>
-<div class="thread-children">
-<div class="thread-node depth-4">
+</div>
+<div class="thread-node depth-0" id="2026-12-02">
 <div class="review-comment">
 <div class="review-comment-header">
 <span class="review-author">Alexandre Ghiti</span>
 <a class="date-chip" href="../2026-12-02_ollama_llama3.1-8b.html" title="First appeared in report for 2026-12-02">2026-12-02</a>
+<span class="inline-review-badge">Inline Review</span>
 <span class="review-tag-badge">Reviewed-by</span>
 <span class="badge" style="color:#856404;background:#fff3cd">Needs Work</span>
 <span class="analysis-source-badge" style="color:#004085;background:#cce5ff" title="Analysis source: LLM">LLM</span>
 </div>
-<div class="review-comment-text">Reviewer noted that the patch does not handle the case where a writeback buffer is refaulted and then swapped back in, which can lead to incorrect eviction cookie being stored.
-
-Reviewer Alexandre Ghiti noted that implementing the proposed solution could lead to re-implementing synchronization within zswap, potentially defeating its purpose as a synchronization layer.</div>
+<div class="review-comment-text">Reviewer Alexandre Ghiti expressed concerns about the invasiveness of the patch series, suggesting it could be a generic problem for all forms of backend transfer mechanisms. He proposed teaching the swap cache to recognize folios added for paths other than swapin and suggested that this could simplify the implementation.</div>
 <details class="raw-body-toggle">
 <summary>Show original comment</summary>
-<pre class="raw-body-text">Hi Chris,
+<pre class="raw-body-text">Hi Yosry, Nhat,
 
-On Wed, Dec 2, 2026 at 8:30 AM Chris Li &lt;chrisl@kernel.org&gt; wrote:
+On Wed, Dec 2, 2026 at 5:59 AM Yosry Ahmed &lt;yosry@kernel.org&gt; wrote:
+&gt;
+&gt; &gt;
+&gt; On Tue, Dec 1, 2026 at 8:40 PM Nhat Pham &lt;nphamcs@gmail.com&gt; wrote:
+&gt; &gt;
+&gt; &gt; On Tue, Dec 1, 2026 at 9:33 PM Yosry Ahmed &lt;yosry@kernel.org&gt; wrote:
+&gt; &gt; &gt;
+&gt; &gt; &gt; On Tue, Dec 1, 2026 at 7:33 PM Nhat Pham &lt;nphamcs@gmail.com&gt; wrote:
+&gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; On Tue, Dec 1, 2026 at 11:17 AM Yosry Ahmed &lt;yosry@kernel.org&gt; wrote:
+&gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; On Tue, Dec 1, 2026 at 9:57 AM Alexandre Ghiti &lt;alex@ghiti.fr&gt; wrote:
+&gt; &gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; &gt; When an anonymous folio is reclaimed, workingset_eviction() stores a
+&gt; &gt; &gt; &gt; &gt; &gt; &quot;shadow&quot; (the eviction cookie) in the swap slot so that a later swap-in
+&gt; &gt; &gt; &gt; &gt; &gt; can be recognised as a refault and, if the refault distance is short
+&gt; &gt; &gt; &gt; &gt; &gt; enough, the page can be re-activated. This is how anon workingset/refault
+&gt; &gt; &gt; &gt; &gt; &gt; detection has worked since commit aae466b0052e (&quot;mm/swap: implement
+&gt; &gt; &gt; &gt; &gt; &gt; workingset detection for anonymous LRU&quot;).
+&gt; &gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; &gt; zswap writeback breaks this in two independent ways:
+&gt; &gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; &gt;   - Over-count at writeback: the shrinker allocates a buffer folio in the
+&gt; &gt; &gt; &gt; &gt; &gt;     swap cache, and the allocation path counts that folio as a refault.
+&gt; &gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; &gt;   - Lost eviction cookie at reclaim: adding the buffer to the swap cache
+&gt; &gt; &gt; &gt; &gt; &gt;     overwrites the slot&#x27;s shadow, so the original cookie is lost; when the
+&gt; &gt; &gt; &gt; &gt; &gt;     buffer folio is finally reclaimed a fresh, inaccurate cookie is minted
+&gt; &gt; &gt; &gt; &gt; &gt;     in its place.
+&gt; &gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; &gt; This series preserves the shadow within zswap itself, without any new
+&gt; &gt; &gt; &gt; &gt; &gt; swap-table or swap-slot state. At writeback, instead of erasing the freed
+&gt; &gt; &gt; &gt; &gt; &gt; zswap entry, the captured shadow is parked in the zswap tree in its place,
+&gt; &gt; &gt; &gt; &gt; &gt; so it outlives the writeback buffer folio.
+&gt; &gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; &gt; Finally, the refault evaluation is moved out of the swap-cache allocator
+&gt; &gt; &gt; &gt; &gt; &gt; into the swap-in callers, so allocating the writeback buffer is no longer
+&gt; &gt; &gt; &gt; &gt; &gt; miscounted as a refault.
+&gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; I admittedly did not look at the individual patches yet, but this
+&gt; &gt; &gt; &gt; &gt; seems to be too invasive. I also wonder how this would interact with
+&gt; &gt; &gt; &gt; &gt; incoming vswap and swap tiering work. Seems like it would become a
+&gt; &gt; &gt; &gt; &gt; generic problem whenever we need to move a page between swap tiers, we
+&gt; &gt; &gt; &gt; &gt; have to allocate a folio in the swap cache, but we want to keep the
+&gt; &gt; &gt; &gt; &gt; shadow intact and avoid reactivation.
+&gt; &gt; &gt; &gt;
+
+Yes it is invasive, I never found a less invasive way to do that!
+
+&gt; &gt; &gt; &gt; Yep. We rely on swap cache as the synchronization point, so
+&gt; &gt; &gt; &gt; unfortunately it will be a problem for all form of backend transfer
+&gt; &gt; &gt; &gt; down the line.
+&gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; Seems like both problems can be fixed if we can teach the swap cache
+&gt; &gt; &gt; &gt; &gt; about a folio being added for paths other than swapin? Patch 1 reads
+&gt; &gt; &gt; &gt; &gt; like it does this, but seems like we still need patch 3 to keep the
+&gt; &gt; &gt; &gt; &gt; shadow alive inside zswap on writeback. I think patch 1 only moved the
+&gt; &gt; &gt; &gt; &gt; refault out of the swap cache but kept allocating a new shadow?
+
+If you prefer, I can come up with a new variant of patch 1 that
+teaches swapcache about swapin and other paths so it does not wrongly
+count the refault during writeback.
+
+But patch 3 is still needed because otherwise a new shadow would be
+minted when the buffer is freed.
+
+&gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; I wonder if both problems can be tackled at once if we handle this
+&gt; &gt; &gt; &gt; &gt; within the swap cache, and if the implementation would be simpler.
+&gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; Porting this solution to vswap kind of gives you the generic solution
+&gt; &gt; &gt; &gt; that you&#x27;re interested in.
+&gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; In vswap world, we add a per-swap-cluster array for the backend. So
+&gt; &gt; &gt; &gt; instead of moving the shadow to the zswap tree during writeback, we
+&gt; &gt; &gt; &gt; will move the shadow to that array instead (and everything else in
+&gt; &gt; &gt; &gt; this patch series stay the same). That is plenty generic - it will
+&gt; &gt; &gt; &gt; work for all form of backend transfer mechanisms that rely on swap
+&gt; &gt; &gt; &gt; cache as the synchronization point.
+&gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; (I&#x27;m not sure if we&#x27;ll have enough tags in 32 bit systems though -
+&gt; &gt; &gt; &gt; might have to add a type field for that setup).
+&gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; So basically, this is another reason that you kind of need vswap for
+&gt; &gt; &gt; &gt; efficient and sound backend transfer :)
+&gt; &gt; &gt;
+&gt; &gt; &gt; I agree that vswap provides a better place for this, but I honestly
+&gt; &gt; &gt; don&#x27;t like shoving the shadow into the zswap entry in the meantime.
+&gt; &gt; &gt; Would this be cleaner / more generic if it&#x27;s done within the
+&gt; &gt; &gt; swapcache? We can always move it to vswap later as needed.
+&gt; &gt;
+&gt; &gt; What do you mean by &quot;within the swap cache&quot;? The swap table slot that
+&gt; &gt; used to hold the shadow now carries the swap cache folio, so we can&#x27;t
+&gt; &gt; really store it there. I guess we can tinker with the folio&#x27;s fields?
+&gt; &gt; Not sure if that&#x27;s cleaner though...
+&gt;
+&gt; Hmm yeah.. I honestly wonder if we should table this (patch 3
+&gt; specifically) until vswap lands. More motivation for landing vswap :P
+&gt;
+
+Yes the virtual_table of vswap would be &quot;prettier&quot; (even though my llm
+and I did not find an easy way to use it during writeback @Nhat).
+
+But as Nhat said (and unless someone has a better idea), this is the
+only thing that would change with vswap, so it won&#x27;t make it easier to
+review.
+
+In addition, this fix then becomes totally un-backportable to stable
+releases (this bug has been present since 5.9).
+
+Thanks for the quick feedback though,
+
+Alex
 
 ---
+
+Hi Chris,
+
+On Wed, Dec 2, 2026 at 8:30 AM Chris Li &lt;chrisl@kernel.org&gt; wrote:
+&gt;
+&gt; &gt;
+&gt; On Tue, Dec 1, 2026 at 10:17 AM Yosry Ahmed &lt;yosry@kernel.org&gt; wrote:
+&gt; &gt;
+&gt; &gt; On Tue, Dec 1, 2026 at 9:57 AM Alexandre Ghiti &lt;alex@ghiti.fr&gt; wrote:
+&gt; &gt; &gt;
+&gt; &gt; &gt; When an anonymous folio is reclaimed, workingset_eviction() stores a
+&gt; &gt; &gt; &quot;shadow&quot; (the eviction cookie) in the swap slot so that a later swap-in
+&gt; &gt; &gt; can be recognised as a refault and, if the refault distance is short
+&gt; &gt; &gt; enough, the page can be re-activated. This is how anon workingset/refault
+&gt; &gt; &gt; detection has worked since commit aae466b0052e (&quot;mm/swap: implement
+&gt; &gt; &gt; workingset detection for anonymous LRU&quot;).
+&gt; &gt; &gt;
+&gt; &gt; &gt; zswap writeback breaks this in two independent ways:
+&gt; &gt; &gt;
+&gt; &gt; &gt;   - Over-count at writeback: the shrinker allocates a buffer folio in the
+&gt; &gt; &gt;     swap cache, and the allocation path counts that folio as a refault.
+&gt; &gt; &gt;
+&gt; &gt; &gt;   - Lost eviction cookie at reclaim: adding the buffer to the swap cache
+&gt; &gt; &gt;     overwrites the slot&#x27;s shadow, so the original cookie is lost; when the
+&gt; &gt; &gt;     buffer folio is finally reclaimed a fresh, inaccurate cookie is minted
+&gt; &gt; &gt;     in its place.
+&gt; &gt; &gt;
+&gt; &gt; &gt; This series preserves the shadow within zswap itself, without any new
+&gt; &gt; &gt; swap-table or swap-slot state. At writeback, instead of erasing the freed
+&gt; &gt; &gt; zswap entry, the captured shadow is parked in the zswap tree in its place,
+&gt; &gt; &gt; so it outlives the writeback buffer folio.
+&gt; &gt; &gt;
+&gt; &gt; &gt; Finally, the refault evaluation is moved out of the swap-cache allocator
+&gt; &gt; &gt; into the swap-in callers, so allocating the writeback buffer is no longer
+&gt; &gt; &gt; miscounted as a refault.
+&gt; &gt;
+&gt; &gt; I admittedly did not look at the individual patches yet, but this
+&gt; &gt; seems to be too invasive. I also wonder how this would interact with
+&gt; &gt; incoming vswap and swap tiering work. Seems like it would become a
+&gt; &gt; generic problem whenever we need to move a page between swap tiers, we
+&gt; &gt; have to allocate a folio in the swap cache, but we want to keep the
+&gt; &gt; shadow intact and avoid reactivation.
+&gt;
+&gt; I feel it is too invasive as well.
+&gt;
+&gt; &gt;
+&gt; &gt; Seems like both problems can be fixed if we can teach the swap cache
+&gt; &gt; about a folio being added for paths other than swapin? Patch 1 reads
+&gt;
+&gt; I am actually thinking the opposite. How about we avoid loading into
+&gt; the swap cache if it is not a page fault? The swap cache&#x27;s folio
+&gt; loading assumes it is for a page fault; there are other counter side
+&gt; effects as well as shadows. If we keep it that way. During writeback,
+&gt; let zswap load into a folio, mark the zswap entry as writing back, and
+&gt; submit it to the block layer. Then when the io completes. There are
+&gt; two case. If there is no page fault for this entry, free the zswap
+&gt; entry and you are done. If a page fault occurs, the page fault handler
+&gt; can notice this zswap entry is writing back. Serve the swap cache
+&gt; normally by installing a new folio into the swap cache, but don&#x27;t
+&gt; delete the zswap entry until the writeback completion callback. The
+&gt; data on the block device is outdated (useless).
+&gt; Do I miss any race condition with this approach?
+&gt;
+&gt; This fits into my original design where the swap cache is the top
+&gt; half, tightly coupled to the user page fault. Moving data between
+&gt; backends is at the bottom half of the swap entry.
 
 Nothing seems to prevent your approach: the races we (my llm and I,
 mostly my llm tbh) found (the slot freed and reused while the write is
@@ -593,51 +1553,559 @@ synchronization inside zswap.
 
 Thanks,
 
-Alex</pre>
-</details>
-<div class="reply-to-label">&#8627; replying to Chris Li</div>
-<a href="https://lore.kernel.org/r/CAEmasaXP8O9WYzfGZTDBOyVsrd7pjvvg0AX_Q0fO6vAhjKSH6w@mail.gmail.com" target="_blank" rel="noopener" class="lore-link">View on lore &#8599;</a>
-<div class="review-comment-signals">Signals: requested changes, potential performance implications, re-implementation of existing functionality</div>
-</div>
-</div>
-</div>
-</div>
-<div class="thread-node depth-4">
-<div class="review-comment">
-<div class="review-comment-header">
-<span class="review-author">Yosry Ahmed</span>
-<a class="date-chip" href="../2026-12-02_ollama_llama3.1-8b.html" title="First appeared in report for 2026-12-02">2026-12-02</a>
-<span class="badge" style="color:#856404;background:#fff3cd">Needs Work</span>
-<span class="analysis-source-badge" style="color:#004085;background:#cce5ff" title="Analysis source: LLM">LLM</span>
-</div>
-<div class="review-comment-text">Reviewer Yosry Ahmed expressed concern that the change to carry over the shadow in patch 3 is not necessary, and questioned its value on top of patches 1 and 2.
+Alex
 
-Reviewer questioned whether the patch is stable-worthy due to its performance focus and lack of recent testing, suggesting that it may not be significantly beneficial on top of vswap</div>
-<details class="raw-body-toggle">
-<summary>Show original comment</summary>
-<pre class="raw-body-text">My beef is actually with patch 3, because I don&#x27;t think carrying over
-the shadow belongs in zswap. How much improvement does patch 3 give us
-on top of 1+2?
+&gt;
+&gt; Chris
+&gt;
+&gt; &gt; like it does this, but seems like we still need patch 3 to keep the
+&gt; &gt; shadow alive inside zswap on writeback. I think patch 1 only moved the
+&gt; &gt; refault out of the swap cache but kept allocating a new shadow?
+&gt; &gt;
+&gt; &gt; I wonder if both problems can be tackled at once if we handle this
+&gt; &gt; within the swap cache, and if the implementation would be simpler.
+&gt;
 
 ---
 
-I am not sure if this is stable-worthy to be honest. It&#x27;s a
-performance thing and it has been a while, so I don&#x27;t think that&#x27;s an
-issue. Perhaps it doesn&#x27;t look much better on top of vswap, but I
-think maintaining the shadow when moving a page between swap backends
-at least fits better there conceptually.</pre>
+Hi Yosry,
+
+On Thu, Dec 3, 2026 at 2:14 AM Yosry Ahmed &lt;yosry@kernel.org&gt; wrote:
+&gt;
+&gt; &gt;
+&gt; &gt; &gt; &gt; &gt; &gt; Yep. We rely on swap cache as the synchronization point, so
+&gt; &gt; &gt; &gt; &gt; &gt; unfortunately it will be a problem for all form of backend transfer
+&gt; &gt; &gt; &gt; &gt; &gt; down the line.
+&gt; &gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; Seems like both problems can be fixed if we can teach the swap cache
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; about a folio being added for paths other than swapin? Patch 1 reads
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; like it does this, but seems like we still need patch 3 to keep the
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; shadow alive inside zswap on writeback. I think patch 1 only moved the
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; refault out of the swap cache but kept allocating a new shadow?
+&gt; &gt;
+&gt; &gt; If you prefer, I can come up with a new variant of patch 1 that
+&gt; &gt; teaches swapcache about swapin and other paths so it does not wrongly
+&gt; &gt; count the refault during writeback.
+&gt; &gt;
+&gt; &gt; But patch 3 is still needed because otherwise a new shadow would be
+&gt; &gt; minted when the buffer is freed.
+&gt;
+&gt; My beef is actually with patch 3, because I don&#x27;t think carrying over
+&gt; the shadow belongs in zswap. How much improvement does patch 3 give us
+&gt; on top of 1+2?
+
+Patch 1 prevents the refault counting at writeback.
+
+Patch 2 prepares for patch 3. Patch 3 prevents minting a new shadow
+when the writeback folio is freed, restoring the original one instead.
+A new shadow makes the swap entry look &quot;young&quot; when it is actually
+very cold (which is why it was written back).
+
+&gt;
+&gt; &gt; &gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; I wonder if both problems can be tackled at once if we handle this
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; within the swap cache, and if the implementation would be simpler.
+&gt; &gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; &gt; Porting this solution to vswap kind of gives you the generic solution
+&gt; &gt; &gt; &gt; &gt; &gt; that you&#x27;re interested in.
+&gt; &gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; &gt; In vswap world, we add a per-swap-cluster array for the backend. So
+&gt; &gt; &gt; &gt; &gt; &gt; instead of moving the shadow to the zswap tree during writeback, we
+&gt; &gt; &gt; &gt; &gt; &gt; will move the shadow to that array instead (and everything else in
+&gt; &gt; &gt; &gt; &gt; &gt; this patch series stay the same). That is plenty generic - it will
+&gt; &gt; &gt; &gt; &gt; &gt; work for all form of backend transfer mechanisms that rely on swap
+&gt; &gt; &gt; &gt; &gt; &gt; cache as the synchronization point.
+&gt; &gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; &gt; (I&#x27;m not sure if we&#x27;ll have enough tags in 32 bit systems though -
+&gt; &gt; &gt; &gt; &gt; &gt; might have to add a type field for that setup).
+&gt; &gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; &gt; So basically, this is another reason that you kind of need vswap for
+&gt; &gt; &gt; &gt; &gt; &gt; efficient and sound backend transfer :)
+&gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; I agree that vswap provides a better place for this, but I honestly
+&gt; &gt; &gt; &gt; &gt; don&#x27;t like shoving the shadow into the zswap entry in the meantime.
+&gt; &gt; &gt; &gt; &gt; Would this be cleaner / more generic if it&#x27;s done within the
+&gt; &gt; &gt; &gt; &gt; swapcache? We can always move it to vswap later as needed.
+&gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; What do you mean by &quot;within the swap cache&quot;? The swap table slot that
+&gt; &gt; &gt; &gt; used to hold the shadow now carries the swap cache folio, so we can&#x27;t
+&gt; &gt; &gt; &gt; really store it there. I guess we can tinker with the folio&#x27;s fields?
+&gt; &gt; &gt; &gt; Not sure if that&#x27;s cleaner though...
+&gt; &gt; &gt;
+&gt; &gt; &gt; Hmm yeah.. I honestly wonder if we should table this (patch 3
+&gt; &gt; &gt; specifically) until vswap lands. More motivation for landing vswap :P
+&gt; &gt; &gt;
+&gt; &gt;
+&gt; &gt; Yes the virtual_table of vswap would be &quot;prettier&quot; (even though my llm
+&gt; &gt; and I did not find an easy way to use it during writeback @Nhat).
+&gt; &gt;
+&gt; &gt; But as Nhat said (and unless someone has a better idea), this is the
+&gt; &gt; only thing that would change with vswap, so it won&#x27;t make it easier to
+&gt; &gt; review.
+&gt; &gt;
+&gt; &gt; In addition, this fix then becomes totally un-backportable to stable
+&gt; &gt; releases (this bug has been present since 5.9).
+&gt;
+&gt; I am not sure if this is stable-worthy to be honest. It&#x27;s a
+&gt; performance thing and it has been a while, so I don&#x27;t think that&#x27;s an
+&gt; issue. Perhaps it doesn&#x27;t look much better on top of vswap, but I
+&gt; think maintaining the shadow when moving a page between swap backends
+&gt; at least fits better there conceptually.
+
+Ok, I still need to go through Chris&#x27;s answers, but the plan so far is
+to send patch 1 (I&#x27;ll try to teach swapcache about writeback as you
+mentioned earlier) on its own and rebase patches 2 and 3 on top of
+vswap for later.
+
+Thanks for your help!
+
+Alex
+
+---
+
+Hi Chris,
+
+On Wed, Dec 2, 2026 at 7:55 PM Chris Li &lt;chrisl@kernel.org&gt; wrote:
+&gt;
+&gt; &gt;
+&gt; On Wed, Dec 2, 2026 at 1:57 AM Alexandre Ghiti &lt;alexghiti@meta.com&gt; wrote:
+&gt; &gt;
+&gt; &gt; Hi Chris,
+&gt; &gt;
+&gt; &gt; On Wed, Dec 2, 2026 at 8:30 AM Chris Li &lt;chrisl@kernel.org&gt; wrote:
+&gt; &gt; &gt; &gt; I admittedly did not look at the individual patches yet, but this
+&gt; &gt; &gt; &gt; seems to be too invasive. I also wonder how this would interact with
+&gt; &gt; &gt; &gt; incoming vswap and swap tiering work. Seems like it would become a
+&gt; &gt; &gt; &gt; generic problem whenever we need to move a page between swap tiers, we
+&gt; &gt; &gt; &gt; have to allocate a folio in the swap cache, but we want to keep the
+&gt; &gt; &gt; &gt; shadow intact and avoid reactivation.
+&gt; &gt; &gt;
+&gt; &gt; &gt; I feel it is too invasive as well.
+&gt; &gt; &gt;
+&gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; Seems like both problems can be fixed if we can teach the swap cache
+&gt; &gt; &gt; &gt; about a folio being added for paths other than swapin? Patch 1 reads
+&gt; &gt; &gt;
+&gt; &gt; &gt; I am actually thinking the opposite. How about we avoid loading into
+&gt; &gt; &gt; the swap cache if it is not a page fault? The swap cache&#x27;s folio
+&gt; &gt; &gt; loading assumes it is for a page fault; there are other counter side
+&gt; &gt; &gt; effects as well as shadows. If we keep it that way. During writeback,
+&gt; &gt; &gt; let zswap load into a folio, mark the zswap entry as writing back, and
+&gt; &gt; &gt; submit it to the block layer. Then when the io completes. There are
+&gt; &gt; &gt; two case. If there is no page fault for this entry, free the zswap
+&gt; &gt; &gt; entry and you are done. If a page fault occurs, the page fault handler
+&gt; &gt; &gt; can notice this zswap entry is writing back. Serve the swap cache
+&gt; &gt; &gt; normally by installing a new folio into the swap cache, but don&#x27;t
+&gt; &gt; &gt; delete the zswap entry until the writeback completion callback. The
+&gt; &gt; &gt; data on the block device is outdated (useless).
+&gt; &gt; &gt; Do I miss any race condition with this approach?
+&gt; &gt; &gt;
+&gt; &gt; &gt; This fits into my original design where the swap cache is the top
+&gt; &gt; &gt; half, tightly coupled to the user page fault. Moving data between
+&gt; &gt; &gt; backends is at the bottom half of the swap entry.
+&gt; &gt;
+&gt; &gt; Nothing seems to prevent your approach: the races we (my llm and I,
+&gt; &gt; mostly my llm tbh) found (the slot freed and reused while the write is
+&gt; &gt; still in flight, a second write to the same slot after a fault,
+&gt; &gt; load/invalidate freeing an entry under writeback,  swapoff waiting for
+&gt; &gt; in-flight writes) can all be fixed.
+&gt;
+&gt; Thanks for checking and raising the swapoff case, that is a good
+&gt; point. I am thinking zswap writeback can just add a reference count to
+&gt; the swap entry for the writeback and release it when done. That
+&gt; ensures the swap entry will not be freed during writeback. Then most
+&gt; of the races you mention for swap entry shouldn&#x27;t need special
+&gt; handling.  Swap off is different, draining the page table is not going
+&gt; to free those swap count own by the write back. Because swapoff is
+&gt; very slow and writeback is very fast in comparison. Mark the swap
+&gt; device as not in use then wait for outstanding writes to complete
+&gt; before trying to unmap the swap entry, we should be good? Can you
+&gt; check on that?
+
+I prototyped your approach with my favourite llm to see what it takes,
+and three things stand out:
+
+- the zswap entry has to stay until the write completes, so every
+writeback now holds both the compressed and the decompressed data at
+the same time. Since writeback is called under memory pressure, this
+is to me the major negative point.
+- struct zswap_entry needs a refcount (a racing swapin must not
+decompress from an entry the completion frees) which makes the struct
+grows from 48 to 56 bytes
+- the swap count taken by the writeback conflicts with exclusive swap PTEs
+
+Regarding swapoff, your idea works: stop new writebacks to the device
+and wait for the in-flight ones before try_to_unuse(), otherwise
+try_to_unuse() finds nothing in the swap cache to wait on and keeps
+retrying.
+
+Is this something we want to pursue? I can spend some time cleaning up
+the prototype (my LLM wrote most of it) and post it as an RFC.
+
+Thanks,
+
+Alex
+
+&gt;
+&gt; &gt;
+&gt; &gt; But wouldn&#x27;t that defeat the purpose of the swap cache as the
+&gt; &gt; synchronization layer? We would have to reimplement that
+&gt; &gt; synchronization inside zswap.
+&gt;
+&gt; Swap cache as a synchronization layer is designed for page fault
+&gt; synchronization, which is the tricky case to get right. That is why I
+&gt; don&#x27;t want unnecessary complexity in the swap cache. It still
+&gt; synchronizes page faults for the write back case, independently of the
+&gt; writeback itself. Zswap, or the swap tier layer needs to manage the
+&gt; writeback lifecycle anyway. In your original approach, when writeback
+&gt; finishes, it needs to install the previous shadow back.
+&gt;
+&gt; Another point is to consider more advanced writeback, such as writing
+&gt; back compressed data. In that case it shouldn&#x27;t need to touch the swap
+&gt; cache at all. That is a very useful feature because it reduces SSD
+&gt; wear.
+&gt; I argue that keeping the swap cache off the writeback path might be
+&gt; simpler and more optimal overall.
+&gt;
+&gt; Chris
+
+---
+
+On Thu, Dec 3, 2026 at 5:18 PM Yosry Ahmed &lt;yosry@kernel.org&gt; wrote:
+&gt;
+&gt; &gt;
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; &gt; &gt; I wonder if both problems can be tackled at once if we handle this
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; &gt; &gt; within the swap cache, and if the implementation would be simpler.
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; &gt; Porting this solution to vswap kind of gives you the generic solution
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; &gt; that you&#x27;re interested in.
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; &gt; In vswap world, we add a per-swap-cluster array for the backend. So
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; &gt; instead of moving the shadow to the zswap tree during writeback, we
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; &gt; will move the shadow to that array instead (and everything else in
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; &gt; this patch series stay the same). That is plenty generic - it will
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; &gt; work for all form of backend transfer mechanisms that rely on swap
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; &gt; cache as the synchronization point.
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; &gt; (I&#x27;m not sure if we&#x27;ll have enough tags in 32 bit systems though -
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; &gt; might have to add a type field for that setup).
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; &gt; So basically, this is another reason that you kind of need vswap for
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; &gt; efficient and sound backend transfer :)
+&gt; &gt; &gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; I agree that vswap provides a better place for this, but I honestly
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; don&#x27;t like shoving the shadow into the zswap entry in the meantime.
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; Would this be cleaner / more generic if it&#x27;s done within the
+&gt; &gt; &gt; &gt; &gt; &gt; &gt; swapcache? We can always move it to vswap later as needed.
+&gt; &gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; &gt; What do you mean by &quot;within the swap cache&quot;? The swap table slot that
+&gt; &gt; &gt; &gt; &gt; &gt; used to hold the shadow now carries the swap cache folio, so we can&#x27;t
+&gt; &gt; &gt; &gt; &gt; &gt; really store it there. I guess we can tinker with the folio&#x27;s fields?
+&gt; &gt; &gt; &gt; &gt; &gt; Not sure if that&#x27;s cleaner though...
+&gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; &gt; Hmm yeah.. I honestly wonder if we should table this (patch 3
+&gt; &gt; &gt; &gt; &gt; specifically) until vswap lands. More motivation for landing vswap :P
+&gt; &gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; Yes the virtual_table of vswap would be &quot;prettier&quot; (even though my llm
+&gt; &gt; &gt; &gt; and I did not find an easy way to use it during writeback @Nhat).
+&gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; But as Nhat said (and unless someone has a better idea), this is the
+&gt; &gt; &gt; &gt; only thing that would change with vswap, so it won&#x27;t make it easier to
+&gt; &gt; &gt; &gt; review.
+&gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; In addition, this fix then becomes totally un-backportable to stable
+&gt; &gt; &gt; &gt; releases (this bug has been present since 5.9).
+&gt; &gt; &gt;
+&gt; &gt; &gt; I am not sure if this is stable-worthy to be honest. It&#x27;s a
+&gt; &gt; &gt; performance thing and it has been a while, so I don&#x27;t think that&#x27;s an
+&gt; &gt; &gt; issue. Perhaps it doesn&#x27;t look much better on top of vswap, but I
+&gt; &gt; &gt; think maintaining the shadow when moving a page between swap backends
+&gt; &gt; &gt; at least fits better there conceptually.
+&gt; &gt;
+&gt; &gt; Ok, I still need to go through Chris&#x27;s answers, but the plan so far is
+&gt; &gt; to send patch 1 (I&#x27;ll try to teach swapcache about writeback as you
+&gt; &gt; mentioned earlier)
+&gt;
+&gt; Not sure if that would be strictly better, it was just an idea, and
+&gt; the hope was mainly to get rid of patch 3 -- which I now realize is
+&gt; unrelated.
+
+It seems better at first sight, so I&#x27;m looking into it.
+
+&gt;
+&gt; &gt; on its own and rebase patches 2 and 3 on top of
+&gt; &gt; vswap for later.
+&gt;
+&gt; Thank you, and sorry if my response was disappointing.
+
+Not at all, we are finally making progress!
+
+Thanks again,
+
+Alex</pre>
 </details>
-<div class="reply-to-label">&#8627; replying to Alexandre Ghiti</div>
-<a href="https://lore.kernel.org/r/CAO9r8zNNUN7tCbD41i6pbuLG2zirD899Fyw8oFAdCWR4kb2JXQ@mail.gmail.com" target="_blank" rel="noopener" class="lore-link">View on lore &#8599;</a>
-<div class="review-comment-signals">Signals: requested changes, performance, stability</div>
+<a href="https://lore.kernel.org/r/CAEmasaV911ikTVF2Tx1y8Rkd1Ewk5v9o4gri5mB+dpJgahy6gg@mail.gmail.com" target="_blank" rel="noopener" class="lore-link">View on lore &#8599;</a>
+<div class="review-comment-signals">Signals: concerns about invasiveness, need for a generic solution</div>
 </div>
 </div>
+<div class="thread-node depth-0" id="2026-12-03">
+<div class="review-comment">
+<div class="review-comment-header">
+<span class="review-author">Yosry Ahmed</span>
+<a class="date-chip" href="../2026-12-03_ollama_llama3.1-8b.html" title="First appeared in report for 2026-12-03">2026-12-03</a>
+<span class="inline-review-badge">Inline Review</span>
+<span class="review-tag-badge">Reviewed-by</span>
+<span class="badge" style="color:#856404;background:#fff3cd">Needs Work</span>
+<span class="analysis-source-badge" style="color:#004085;background:#cce5ff" title="Analysis source: LLM">LLM</span>
+</div>
+<div class="review-comment-text">Yosry Ahmed expressed concerns that adding a reference count to zswap entries for writeback would lead to increased memory usage due to the need to hold both compressed and decompressed data, potentially causing issues with userspace mappings and swap slot synchronization. He also questioned whether the added complexity is warranted.</div>
+<details class="raw-body-toggle">
+<summary>Show original comment</summary>
+<pre class="raw-body-text">&gt; &gt; Thanks for checking and raising the swapoff case, that is a good
+&gt; &gt; point. I am thinking zswap writeback can just add a reference count to
+&gt; &gt; the swap entry for the writeback and release it when done. That
+&gt; &gt; ensures the swap entry will not be freed during writeback. Then most
+&gt; &gt; of the races you mention for swap entry shouldn&#x27;t need special
+&gt; &gt; handling.  Swap off is different, draining the page table is not going
+&gt; &gt; to free those swap count own by the write back. Because swapoff is
+&gt; &gt; very slow and writeback is very fast in comparison. Mark the swap
+&gt; &gt; device as not in use then wait for outstanding writes to complete
+&gt; &gt; before trying to unmap the swap entry, we should be good? Can you
+&gt; &gt; check on that?
+&gt;
+&gt; I prototyped your approach with my favourite llm to see what it takes,
+&gt; and three things stand out:
+&gt;
+&gt; - the zswap entry has to stay until the write completes, so every
+&gt; writeback now holds both the compressed and the decompressed data at
+&gt; the same time. Since writeback is called under memory pressure, this
+&gt; is to me the major negative point.
+&gt; - struct zswap_entry needs a refcount (a racing swapin must not
+&gt; decompress from an entry the completion frees) which makes the struct
+&gt; grows from 48 to 56 bytes
+
+Increasing the size of zswap_entry has to have a *very* strong reason
+behind it. 8 extra bytes is 0.2% of the uncompressed size of pages in
+zswap. If pages compress 3x, that&#x27;s an extra 0.6% memory overhead on
+the compressed pool, which could be gigabytes of memory on a large
+host.
+
+---
+
+On Thu, Dec 3, 2026 at 8:54 AM Chris Li &lt;chrisl@kernel.org&gt; wrote:
+&gt;
+&gt; On Thu, Dec 3, 2026 at 8:23 AM Yosry Ahmed &lt;yosry@kernel.org&gt; wrote:
+&gt; &gt;
+&gt; &gt; On Wed, Dec 2, 2026 at 5:51 PM Chris Li &lt;chrisl@kernel.org&gt; wrote:
+&gt; &gt; &gt;
+&gt; &gt; &gt; On Wed, Dec 2, 2026 at 5:12 PM Yosry Ahmed &lt;yosry@kernel.org&gt; wrote:
+&gt; &gt; &gt; &gt;
+&gt; &gt; &gt; &gt; On Wed, Dec 2, 2026 at 10:55 AM Chris Li &lt;chrisl@kernel.org&gt; wrote:
+&gt; &gt; &gt; &gt; I think we still need to go through the swapcache to synchronize
+&gt; &gt; &gt; &gt; incoming page faults on the writeback page, otherwise we could end up
+&gt; &gt; &gt; &gt; with 2 copies of the page, right?
+&gt; &gt; &gt;
+&gt; &gt; &gt; The incoming page fault is still using the current swap cache part. So
+&gt; &gt; &gt; two page faults are fine there.  The write back is using a different
+&gt; &gt; &gt; folio not insert into the swap cache.  However the folio being written
+&gt; &gt; &gt; back is not visible to the process so that is fine. The page fault
+&gt; &gt; &gt; data will load from the zswap entry into the swap cache.
+&gt; &gt;
+&gt; &gt; What happens if they race?
+&gt; &gt;
+&gt; &gt; - Zswap starts writeback, allocates a folio *not* in the swap cache
+&gt; &gt; and swaps in into it. Assuming writeback won&#x27;t delete the entry from
+&gt; &gt; the xarray or free it as it does today.
+&gt; Ack.
+&gt;
+&gt; &gt; - A page fault happens on the same page, now the page fault allocates
+&gt; &gt; a new folio in the swap cache, and decompresses the compressed page
+&gt; &gt; again into it.
+&gt; Ack.
+&gt;
+&gt; &gt;
+&gt; &gt; Now we have two copies of the page in memory at the same time.
+&gt;
+&gt; Ack.
+&gt;
+&gt; &gt; Userspace mappings point at one and zswap writeback is swapping out
+&gt; &gt; another. You can&#x27;t have two folios pointing at the same swap slot, at
+&gt;
+&gt; The folio being written back can be considered a bounce buffer
+&gt; belonging to the block device side, it has nothing to do with the
+&gt; upper part of swap, PTE etc.
+&gt;
+&gt; &gt; least not without a lot of special casing, or having the writeback
+&gt; &gt; folio just written out directly to the swapfile without getting the
+&gt; &gt; slot first. The data can also get out of sync if the mapped folio is
+&gt; &gt; written to before the writeback folio is written out.
+&gt;
+&gt; That is the one byte refcount in the zswap entry we are discussing in
+&gt; the other email. We can use some exploration to see exactly how bad
+&gt; the change is; now, with LLMs doing most of the heavy lifting of
+&gt; validation.
+
+I don&#x27;t see how the refcount can help with having out of sync copies
+of the folio in memory. Also, I don&#x27;t think the complexity is
+warranted here to be honest.
+
+&gt; &gt; Overall, I think it opens a large can of worms if we do not go through
+&gt; &gt; the swap cache. A lot of things can break.
+&gt;
+&gt; Think about writing the compressed data to drive case. It is the same
+&gt; set of complexity you need to deal with any way.
+
+Writing compressed data is a different use case that may warrant
+additional complexity. But I do imagine that if we do so, we still
+won&#x27;t have multiple competing writes to the same swap slots. We&#x27;d
+probably carve out an area on disk to write compressed memory, or
+multiplex them onto swap slots? Not sure, I didn&#x27;t think it through.
+
+---
+
+On Thu, Dec 3, 2026 at 8:58 AM Chris Li &lt;chrisl@kernel.org&gt; wrote:
+&gt;
+&gt; On Thu, Dec 3, 2026 at 8:25 AM Yosry Ahmed &lt;yosry@kernel.org&gt; wrote:
+&gt; &gt;
+&gt; &gt; &gt; &gt; Thanks for checking and raising the swapoff case, that is a good
+&gt; &gt; &gt; &gt; point. I am thinking zswap writeback can just add a reference count to
+&gt; &gt; &gt; &gt; the swap entry for the writeback and release it when done. That
+&gt; &gt; &gt; &gt; ensures the swap entry will not be freed during writeback. Then most
+&gt; &gt; &gt; &gt; of the races you mention for swap entry shouldn&#x27;t need special
+&gt; &gt; &gt; &gt; handling.  Swap off is different, draining the page table is not going
+&gt; &gt; &gt; &gt; to free those swap count own by the write back. Because swapoff is
+&gt; &gt; &gt; &gt; very slow and writeback is very fast in comparison. Mark the swap
+&gt; &gt; &gt; &gt; device as not in use then wait for outstanding writes to complete
+&gt; &gt; &gt; &gt; before trying to unmap the swap entry, we should be good? Can you
+&gt; &gt; &gt; &gt; check on that?
+&gt; &gt; &gt;
+&gt; &gt; &gt; I prototyped your approach with my favourite llm to see what it takes,
+&gt; &gt; &gt; and three things stand out:
+&gt; &gt; &gt;
+&gt; &gt; &gt; - the zswap entry has to stay until the write completes, so every
+&gt; &gt; &gt; writeback now holds both the compressed and the decompressed data at
+&gt; &gt; &gt; the same time. Since writeback is called under memory pressure, this
+&gt; &gt; &gt; is to me the major negative point.
+&gt; &gt; &gt; - struct zswap_entry needs a refcount (a racing swapin must not
+&gt; &gt; &gt; decompress from an entry the completion frees) which makes the struct
+&gt; &gt; &gt; grows from 48 to 56 bytes
+&gt; &gt;
+&gt; &gt; Increasing the size of zswap_entry has to have a *very* strong reason
+&gt; &gt; behind it. 8 extra bytes is 0.2% of the uncompressed size of pages in
+&gt; &gt; zswap. If pages compress 3x, that&#x27;s an extra 0.6% memory overhead on
+&gt; &gt; the compressed pool, which could be gigabytes of memory on a large
+&gt; &gt; host.
+&gt;
+&gt; First of all, it is likely we don&#x27;t need to bump the zswap entry size.
+&gt;
+&gt; Previously, I suggested reducing the zswap entry size -8 by indexing
+&gt; the pool handle or something similar. The idea is being pursued by
+&gt; someone else but the review got stalled. So if you want to save space
+&gt; there are other low-hanging fruit opportunities.
+
+That was not stalled, it is already merged :)</pre>
+</details>
+<a href="https://lore.kernel.org/r/CAO9r8zPkSR4jtC6g9e=SavuFSB==T8Ft2zxF+7xEs55jU==pAg@mail.gmail.com" target="_blank" rel="noopener" class="lore-link">View on lore &#8599;</a>
+<div class="review-comment-signals">Signals: requested changes, concerns about complexity</div>
 </div>
 </div>
+<div class="thread-node depth-0" id="2026-12-04">
+<div class="review-comment">
+<div class="review-comment-header">
+<span class="review-author">Kairui Song</span>
+<a class="date-chip" href="../2026-12-03_ollama_llama3.1-8b.html" title="First appeared in report for 2026-12-04">2026-12-04</a>
+<span class="review-tag-badge">Reviewed-by</span>
+<span class="badge" style="color:#856404;background:#fff3cd">Needs Work</span>
+<span class="analysis-source-badge" style="color:#004085;background:#cce5ff" title="Analysis source: LLM">LLM</span>
 </div>
-</div>
-</div>
-</div>
+<div class="review-comment-text">Reviewer Kairui Song noted that the problem described in this patch also affects swap readahead, suggesting that a similar solution to what was previously implemented for ZRAM could be applied to both ZSWAP and common SWAP readahead. They also pointed out that refault evaluation must be done before calling folio_add_lru(), and suggested using folio_mark_access() to handle the usage of folio_add_lru().</div>
+<details class="raw-body-toggle">
+<summary>Show original comment</summary>
+<pre class="raw-body-text">On Wed, Dec 2, 2026 at 1:58 AM Alexandre Ghiti &lt;alex@ghiti.fr&gt; wrote:
+&gt;
+&gt; When an anonymous folio is reclaimed, workingset_eviction() stores a
+&gt; &quot;shadow&quot; (the eviction cookie) in the swap slot so that a later swap-in
+&gt; can be recognised as a refault and, if the refault distance is short
+&gt; enough, the page can be re-activated. This is how anon workingset/refault
+&gt; detection has worked since commit aae466b0052e (&quot;mm/swap: implement
+&gt; workingset detection for anonymous LRU&quot;).
+&gt;
+&gt; zswap writeback breaks this in two independent ways:
+&gt;
+&gt;   - Over-count at writeback: the shrinker allocates a buffer folio in the
+&gt;     swap cache, and the allocation path counts that folio as a refault.
+&gt;
+&gt;   - Lost eviction cookie at reclaim: adding the buffer to the swap cache
+&gt;     overwrites the slot&#x27;s shadow, so the original cookie is lost; when the
+&gt;     buffer folio is finally reclaimed a fresh, inaccurate cookie is minted
+&gt;     in its place.
+&gt;
+&gt; This series preserves the shadow within zswap itself, without any new
+&gt; swap-table or swap-slot state. At writeback, instead of erasing the freed
+&gt; zswap entry, the captured shadow is parked in the zswap tree in its place,
+&gt; so it outlives the writeback buffer folio.
+&gt;
+&gt; Finally, the refault evaluation is moved out of the swap-cache allocator
+&gt; into the swap-in callers, so allocating the writeback buffer is no longer
+&gt; miscounted as a refault.
+&gt;
+&gt; Results
+&gt; -------
+&gt;
+&gt; Measured with a sysbench OLTP (MariaDB) workload in a memory cgroup sized
+&gt; so the dataset and InnoDB buffer pool both overcommit it, with the zswap
+&gt; shrinker on so entries are continuously written back to an NVMe swap
+&gt; device (classic LRU; MGLRU off). Anon workingset counters over each run,
+&gt; baseline vs this series, mean +/- stddev over 6 and 8 runs (runs where
+&gt; mysqld aborted, which happened on both kernels, are left out):
+&gt;
+&gt;   workingset_refault_anon   17.93M +/- 2.17M  -&gt;  12.70M +/- 1.08M   -29%
+&gt;   workingset_activate_anon   3.52M +/- 0.45M  -&gt;   1.03M +/- 0.09M   -71%
+&gt;   workingset_restore_anon     721k +/-  126k  -&gt;    153k +/-   18k   -79%
+&gt;
+&gt; Normalised per transaction, the reduction is -34%/-73%/-80%, while the
+&gt; swap work per transaction is unchanged (zswpwb -1%, pswpin -1%), so the
+&gt; reduction is not from doing less work. The run-to-run variance of these
+&gt; counters drops as well.
+&gt;
+&gt; Throughput is unaffected: transactions/s is 806 +/- 122 -&gt; 861 +/- 94,
+&gt; within the run-to-run variance.
+&gt;
+
+Hello Alexandre,
+
+Sorry I joined the discussion late again :P. was busy with a few other
+things. But as I took a look, this one is really not just a zswap problem.
+
+Swap readhead also suffers similiar problem and about 3 years ago I
+tried to implemeted something like hold the shadow in page-&gt;index
+until the folio is added back to the VMA (actual fault) and it worked
+internally. Because when the folio is still in swap cache and being
+mappingless, it&#x27;s folio-&gt;index is compeletly idle. And given the fact
+that folio-&gt;index is suppose to mean the offset in the mapping, when
+the folio is in swap cache mapping, it&#x27;s offset is swap entry which is
+in folio-&gt;private already, folio-&gt;index then can be used for something
+else. IIRC that&#x27;s not hard to implement, but it might be a bit ugly
+unless we find good definitions for helpers and structs and need some
+smart tricks to handle a few corner cases. We moved away from that
+during the rebase because the gain was trivial for ZRAM, and since we
+mostly use ZRAM, we tried pushing that upstream, but it&#x27;s very
+outdated. But will something like that work better? And maybe we can
+work on a similar approach? So we can reuse it for both ZSWAP / common
+SWAP readahead.
+
+Oh and, we need to carefully handle the usage of folio_add_lru(),
+refault evluation must be done before that. For readahead and folio to
+be actually installed later, we need folio_mark_accessex(). (This is
+somehow related to my recnent work with MGLRU-FG, but for now let&#x27;s
+just use folio_mark_access, later we can use a flag to tell LRU that
+it&#x27;s a mapped fault and not a common FD fault, LRU_REF_MAPPED there).</pre>
+</details>
+<a href="https://lore.kernel.org/r/CAMgjq7AicLjfOe5RVtkPCmzqNQSf+An+OzfwevkVUwxqyAT=Zw@mail.gmail.com" target="_blank" rel="noopener" class="lore-link">View on lore &#8599;</a>
+<div class="review-comment-signals">Signals: requested changes, suggested improvements</div>
 </div>
 </div>
 </div>
