@@ -1,0 +1,52 @@
+{
+  "thread_id": "axIeWvZRPpIrmbJY@shutemov.name",
+  "subject": "[PATCH] mm: page_alloc: do not capture HIGHATOMIC pages",
+  "url": "https://lore.kernel.org/all/axIeWvZRPpIrmbJY@shutemov.name/",
+  "dates": {
+    "2026-12-04": {
+      "report_file": "2026-12-04_ollama_llama3.1-8b.html",
+      "developer": "Kiryl Shutsemau",
+      "reviews": [
+        {
+          "author": "Dev Jain",
+          "summary": "Reviewer noted that the patch's assumption about page capture during slab churn may not hold due to frequent page freeing, which can lead to unexpected compaction captures.\n\nReviewer Dev Jain suggested auditing all cases to ensure pages are not handed out when they should be restricted, citing watermark restrictions and the possibility of get_page_from_freelist() failing due to these restrictions.",
+          "sentiment": "needs_work",
+          "sentiment_signals": [
+            "requested changes"
+          ],
+          "has_inline_review": false,
+          "tags_given": [
+            "Reviewed-by"
+          ],
+          "analysis_source": "llm",
+          "raw_body": "\"Plain slab churn is enough to hit it\" hmm because freeing of pages is\nvery frequent, there is a high chance that someone will satisfy the\nconditions of compaction_capture(), makes sense.\n\n---\n\nLooks good at cursory glance. You may want to audit all cases, for example,\nperhaps we hand out a page which was not supposed to be handed out due to\nwatermark restrictions etc. Essentially, if capc->page == NULL but compaction\nwas indeed able to create the free space, we need to consider the cases where\nget_page_from_freelist() would definitely fail to get that page due to \"restrictions\".",
+          "reply_to": "Kiryl (Meta)",
+          "message_date": "2026-12-04",
+          "message_id": "f5355d9d-5d23-4b38-9380-f1a3e20496f5@arm.com",
+          "email": "dev.jain@arm.com",
+          "is_maintainer": false
+        },
+        {
+          "author": "Kiryl (Meta) (author)",
+          "summary": "The author addressed Dev's concern about the interaction between compaction_capture() and freelists, explaining that capture does not handle whole block conversions like freelists do, which can lead to pages being freed on the wrong freelist. The author provided a diff for two additional changes: moving change_pageblock_range() up in the code and converting captured blocks. They asked Rik if he is OK with replacing his RFC patch with this new conversion logic.",
+          "sentiment": "neutral",
+          "sentiment_signals": [
+            "clarification",
+            "explanation"
+          ],
+          "has_inline_review": false,
+          "tags_given": [],
+          "analysis_source": "llm",
+          "raw_body": "I went through get_page_from_freelist(). With Qi's patch and mine,\ncapture does not hand out a page the freelists would refuse.\n\nWatermarks seem to be fine: the captured page was just freed by\ncompaction, and the page compaction consumes is the migration target,\nwhich __isolate_free_page() takes only above min. compaction_suitable()\nalready checked the request's watermark and lowmem reserve before\ncompaction started. try_to_compact_pages() applies the same cpuset check\nas the freelists.\n\nThe difference is the pageblock type.\n\nWhen the freelists give a whole block to another migratetype,\ntry_to_claim_block() converts it; capture does not. Harmless if the\nallocation is freed whole, but a partial free puts pages on the old\ntype's freelist: a THP captures a whole unmovable block, a partial\nmunmap() splits it, and unmovable allocations fill the freed pages next\nto the remaining movable ones.\n\nRik, your RFC [1] converts only a movable block taken by a non-movable\nrequest. The diff below converts in every direction. It needs Qi's\npatch, or it would convert a highatomic block.\n\nThe compaction_capture() fixes could go as one series:\n\n  1. Qi's patch, as posted;\n  2. the ALLOC_NOFRAGMENT check from my previous mail;\n  3. move change_pageblock_range() up, no functional change;\n  4. convert a whole captured block.\n\nThe diff below is 3 and 4. Rik, are you OK with 4 replacing your 5/5?\n\nVlastimil, Dev, if it looks good I can submit it. Or Qi's patch can go\nin on its own, ahead of the rest.\n\n[1] https://lore.kernel.org/all/20261007021250.1665929-6-riel@surriel.com/\n\ndiff --git a/mm/page_alloc.c b/mm/page_alloc.c\n--- a/mm/page_alloc.c\n+++ b/mm/page_alloc.c\n@@ -545,6 +545,17 @@ static void set_pageblock_migratetype(struct page *page,\n \t\t\t\t  PAGEBLOCK_MIGRATETYPE_MASK | PAGEBLOCK_ISO_MASK);\n }\n \n+static void change_pageblock_range(struct page *pageblock_page,\n+\t\t\t\t   int start_order, int migratetype)\n+{\n+\tint nr_pageblocks = 1 << (start_order - pageblock_order);\n+\n+\twhile (nr_pageblocks--) {\n+\t\tset_pageblock_migratetype(pageblock_page, migratetype);\n+\t\tpageblock_page += pageblock_nr_pages;\n+\t}\n+}\n+\n void __meminit init_pageblock_migratetype(struct page *page,\n \t\t\t\t\t  enum migratetype migratetype,\n \t\t\t\t\t  bool isolate)\n@@ -759,6 +770,14 @@ compaction_capture(struct capture_control *capc, struct page *page,\n \t\ttrace_mm_page_alloc_extfrag(page, capc->order, order,\n \t\t\t\t\t    capc->migratetype, migratetype);\n \n+\t/*\n+\t * The freelists convert a whole block they hand to another\n+\t * migratetype, see try_to_claim_block(). Do the same, so that\n+\t * pages freed from it later go to the right freelist.\n+\t */\n+\tif (order >= pageblock_order && migratetype != capc->migratetype)\n+\t\tchange_pageblock_range(page, order, capc->migratetype);\n+\n \tcapc->page = page;\n \treturn true;\n }\n@@ -906,17 +925,6 @@ buddy_merge_likely(unsigned long pfn, unsigned long buddy_pfn,\n \t\t\tNULL) != NULL;\n }\n \n-static void change_pageblock_range(struct page *pageblock_page,\n-\t\t\t\t   int start_order, int migratetype)\n-{\n-\tint nr_pageblocks = 1 << (start_order - pageblock_order);\n-\n-\twhile (nr_pageblocks--) {\n-\t\tset_pageblock_migratetype(pageblock_page, migratetype);\n-\t\tpageblock_page += pageblock_nr_pages;\n-\t}\n-}\n-\n /*\n  * Freeing function for a buddy system allocator.\n  *\n-- \n  Kiryl Shutsemau / Kirill A. Shutemov",
+          "reply_to": "Dev Jain",
+          "message_date": "2026-12-04",
+          "message_id": "axM7NP2_6idNMxQ1@shutemov.name",
+          "email": "kas@kernel.org",
+          "is_maintainer": false
+        }
+      ],
+      "analysis_source": "llm-per-reviewer",
+      "patch_summary": "This patch prevents HIGHATOMIC pages from being captured by compaction, which can lead to fragmentation and churn in the slab allocator. The problem arises when unmovable and reclaimable requests capture each other's pages, causing issues under certain conditions. To solve this issue, the patch adds an 'alloc_flags' field to the 'capture_control' structure and rejects pages that would be refused by the freelists under ALLOC_NOFRAGMENT."
+    }
+  }
+}
