@@ -238,9 +238,110 @@
     <div class="home-link"><a href="../index.html">&larr; Back to reports</a></div>
     <h1>[PATCH v3 02/12] cgroup: kill a child forked while cgroup.kill runs</h1>
     <div class="lore-link"><a href="https://lore.kernel.org/all/20261204184041.1489976-3-shakeel.butt@linux.dev/" target="_blank">View on lore.kernel.org &rarr;</a></div>
-    <div class="date-range">Submitted: <strong>2026-12-04</strong><div class="date-range-nav">Active on: <a href="#2026-12-04">2026-12-04</a></div></div>
-    <div class="patch-summary-block"><div class="patch-summary-label">Patch summary</div><div class="patch-summary-text">This patch fixes a race condition between the cgroup.kill operation and process forking, where a child process could survive the kill by reading an outdated sequence number. The fix involves making the sequence number odd while a kill is in progress, so that any forked children will see an odd number and be killed. This approach ensures that the window of vulnerability between the iterator step and sending the SIGKILL signal is eliminated.</div></div>
-    <div class="no-reviews">No review comments yet.</div>
+    <div class="date-range">Submitted: <strong>2026-12-04</strong>&nbsp;&nbsp;&middot;&nbsp;&nbsp;Last comment: <strong>2026-12-06</strong><div class="date-range-nav">Active on: <a href="#2026-12-06">2026-12-06</a> &bull; <a href="#2026-12-04">2026-12-04</a></div></div>
+    <div class="patch-summary-block"><div class="patch-summary-label">Patch summary</div><div class="patch-summary-text">This patch series addresses a race condition in the cgroup.kill mechanism, where a child process can survive being killed due to a window of opportunity between the iterator step and sending the SIGKILL signal. The patch introduces a sequence number (kill_seq) that is incremented while __cgroup_kill() walks the tasks, ensuring that any forking parent will see an odd kill_seq value or a changed one, thus killing the child process.</div></div>
+    <div class="thread-tree">
+<div class="thread-node depth-0">
+<div class="review-comment">
+<div class="review-comment-header">
+<span class="review-author">Shakeel Butt</span>
+<a class="date-chip" href="../2026-12-06_ollama_llama3.1-8b.html" title="First appeared in report for 2026-12-06">2026-12-06</a>
+<span class="badge" style="color:#383d41;background:#e2e3e5">Neutral</span>
+<span class="analysis-source-badge" style="color:#004085;background:#cce5ff" title="Analysis source: LLM">LLM</span>
+</div>
+<div class="review-comment-text">Acknowledged Tejun&#x27;s suggestion and expressed willingness to incorporate it into the next version of the patch series.</div>
+<details class="raw-body-toggle">
+<summary>Show original comment</summary>
+<pre class="raw-body-text">On Sun, Dec 06, 2026 at 04:44:21AM -1000, Tejun Heo wrote:
+&gt; Hello,
+&gt; 
+&gt; On Fri, Dec 04, 2026 at 10:40:31AM -0800, Shakeel Butt wrote:
+&gt; ...
+&gt; &gt; @@ -7208,7 +7220,8 @@ void cgroup_post_fork(struct task_struct *child,
+&gt; &gt;  		 * child down right after we finished preparing it for
+&gt; &gt;  		 * userspace.
+&gt; &gt;  		 */
+&gt; &gt; -		kill = kargs-&gt;kill_seq != cgrp_kill_seq;
+&gt; &gt; +		kill = kargs-&gt;kill_seq != cgrp_kill_seq ||
+&gt; &gt; +		       (kargs-&gt;kill_seq &amp; 1);
+&gt; 
+&gt; Odd while the walk is in progress and a reader that fails if it was odd
+&gt; or changed is a seqcount. Can this use one instead of open coding it?
+&gt; Something like:
+&gt; 
+&gt; 	/* __cgroup_kill() */
+&gt; 	raw_write_seqcount_begin(&amp;cgrp-&gt;kill_seq);
+&gt; 	/* walk the tasks */
+&gt; 	raw_write_seqcount_end(&amp;cgrp-&gt;kill_seq);
+&gt; 
+&gt; 	/* cgroup_css_set_fork() */
+&gt; 	kargs-&gt;kill_seq = raw_seqcount_begin(&amp;dst_cgrp-&gt;kill_seq);
+&gt; 
+&gt; 	/* cgroup_post_fork() */
+&gt; 	kill = read_seqcount_retry(&amp;cgrp-&gt;kill_seq, kargs-&gt;kill_seq);
+&gt; 
+
+Thanks for taking a look. Will switch to seqcount in next version. I will wait
+for your take on remaining fixes before sending out the next version.
+
+Shakeel
+
+</pre>
+</details>
+</div>
+<div class="thread-children">
+<div class="thread-node depth-1" id="2026-12-06">
+<div class="review-comment">
+<div class="review-comment-header">
+<span class="review-author">Tejun Heo</span>
+<a class="date-chip" href="../2026-12-06_ollama_llama3.1-8b.html" title="First appeared in report for 2026-12-06">2026-12-06</a>
+<span class="review-tag-badge">Reviewed-by</span>
+<span class="badge" style="color:#383d41;background:#e2e3e5">Neutral</span>
+<span class="analysis-source-badge" style="color:#004085;background:#cce5ff" title="Analysis source: LLM">LLM</span>
+</div>
+<div class="review-comment-text">Suggested using a seqcount instead of open coding the kill_seq logic, providing a more efficient and scalable solution.</div>
+<details class="raw-body-toggle">
+<summary>Show original comment</summary>
+<pre class="raw-body-text">Hello,
+
+On Fri, Dec 04, 2026 at 10:40:31AM -0800, Shakeel Butt wrote:
+...
+&gt; @@ -7208,7 +7220,8 @@ void cgroup_post_fork(struct task_struct *child,
+&gt;  		 * child down right after we finished preparing it for
+&gt;  		 * userspace.
+&gt;  		 */
+&gt; -		kill = kargs-&gt;kill_seq != cgrp_kill_seq;
+&gt; +		kill = kargs-&gt;kill_seq != cgrp_kill_seq ||
+&gt; +		       (kargs-&gt;kill_seq &amp; 1);
+
+Odd while the walk is in progress and a reader that fails if it was odd
+or changed is a seqcount. Can this use one instead of open coding it?
+Something like:
+
+	/* __cgroup_kill() */
+	raw_write_seqcount_begin(&amp;cgrp-&gt;kill_seq);
+	/* walk the tasks */
+	raw_write_seqcount_end(&amp;cgrp-&gt;kill_seq);
+
+	/* cgroup_css_set_fork() */
+	kargs-&gt;kill_seq = raw_seqcount_begin(&amp;dst_cgrp-&gt;kill_seq);
+
+	/* cgroup_post_fork() */
+	kill = read_seqcount_retry(&amp;cgrp-&gt;kill_seq, kargs-&gt;kill_seq);
+
+Thanks.
+
+--
+tejun
+</pre>
+</details>
+<div class="reply-to-label">&#8627; replying to Shakeel Butt</div>
+<div class="review-comment-signals">Signals: seqcount suggestion</div>
+</div>
+</div>
+</div>
+</div>
+</div>
 
     <footer>LKML Daily Activity Tracker</footer>
     <script>
