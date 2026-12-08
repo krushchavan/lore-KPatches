@@ -238,7 +238,7 @@
     <div class="home-link"><a href="../index.html">&larr; Back to reports</a></div>
     <h1>[PATCH v5 0/3] mm: fix workingset refaults in the zswap writeback path</h1>
     <div class="lore-link"><a href="https://lore.kernel.org/all/20261201175729.790028-1-alex@ghiti.fr/" target="_blank">View on lore.kernel.org &rarr;</a></div>
-    <div class="date-range">Submitted: <strong>2026-12-01</strong>&nbsp;&nbsp;&middot;&nbsp;&nbsp;Last comment: <strong>2026-12-04</strong><div class="date-range-nav">Active on: <a href="#2026-12-04">2026-12-04</a> &bull; <a href="#2026-12-03">2026-12-03</a> &bull; <a href="#2026-12-02">2026-12-02</a> &bull; <a href="#2026-12-01">2026-12-01</a></div></div>
+    <div class="date-range">Submitted: <strong>2026-12-01</strong>&nbsp;&nbsp;&middot;&nbsp;&nbsp;Last comment: <strong>2026-12-07</strong><div class="date-range-nav">Active on: <a href="#2026-12-07">2026-12-07</a> &bull; <a href="#2026-12-04">2026-12-04</a> &bull; <a href="#2026-12-03">2026-12-03</a> &bull; <a href="#2026-12-02">2026-12-02</a> &bull; <a href="#2026-12-01">2026-12-01</a></div></div>
     <div class="patch-summary-block"><div class="patch-summary-label">Patch summary</div><div class="patch-summary-text">This patch series fixes two issues in the zswap writeback path that cause incorrect workingset refaults. The first issue is over-counting at writeback, where a buffer folio allocated by the shrinker is counted as a refault. The second issue is lost eviction cookies at reclaim, where the original cookie is overwritten when adding the buffer to the swap cache. To fix these issues, the patch series preserves the shadow within zswap itself and moves the refault evaluation out of the swap-cache allocator into the swap-in callers. This results in a significant reduction (29-80%) in workingset refaults, activations, and restores for anonymous pages.</div></div>
     <div class="thread-tree">
 <div class="thread-node depth-0" id="2026-12-01">
@@ -2106,6 +2106,129 @@ it&#x27;s a mapped fault and not a common FD fault, LRU_REF_MAPPED there).</pre>
 </details>
 <a href="https://lore.kernel.org/r/CAMgjq7AicLjfOe5RVtkPCmzqNQSf+An+OzfwevkVUwxqyAT=Zw@mail.gmail.com" target="_blank" rel="noopener" class="lore-link">View on lore &#8599;</a>
 <div class="review-comment-signals">Signals: requested changes, suggested improvements</div>
+</div>
+</div>
+<div class="thread-node depth-0" id="2026-12-07">
+<div class="review-comment">
+<div class="review-comment-header">
+<span class="review-author">Alexandre Ghiti</span>
+<a class="date-chip" href="../2026-12-07_ollama_llama3.1-8b.html" title="First appeared in report for 2026-12-07">2026-12-07</a>
+<span class="inline-review-badge">Inline Review</span>
+<span class="review-tag-badge">Reviewed-by</span>
+<span class="badge" style="color:#856404;background:#fff3cd">Needs Work</span>
+<span class="analysis-source-badge" style="color:#004085;background:#cce5ff" title="Analysis source: LLM">LLM</span>
+</div>
+<div class="review-comment-text">Alexandre Ghiti noted that swap readhead folios get &#x27;refaulted&#x27; during readahead even before they are accessed and suggested reusing a solution he implemented to hold the shadow in page-&gt;index until the folio is added back to the VMA, which would be cleaner and require fewer zswap additions.</div>
+<details class="raw-body-toggle">
+<summary>Show original comment</summary>
+<pre class="raw-body-text">Hi Kairui,
+
+On Thu, Dec 3, 2026 at 5:32 PM Kairui Song &lt;ryncsn@gmail.com&gt; wrote:
+&gt;
+&gt; &gt;
+&gt; On Wed, Dec 2, 2026 at 1:58 AM Alexandre Ghiti &lt;alex@ghiti.fr&gt; wrote:
+&gt; &gt;
+&gt; &gt; When an anonymous folio is reclaimed, workingset_eviction() stores a
+&gt; &gt; &quot;shadow&quot; (the eviction cookie) in the swap slot so that a later swap-in
+&gt; &gt; can be recognised as a refault and, if the refault distance is short
+&gt; &gt; enough, the page can be re-activated. This is how anon workingset/refault
+&gt; &gt; detection has worked since commit aae466b0052e (&quot;mm/swap: implement
+&gt; &gt; workingset detection for anonymous LRU&quot;).
+&gt; &gt;
+&gt; &gt; zswap writeback breaks this in two independent ways:
+&gt; &gt;
+&gt; &gt;   - Over-count at writeback: the shrinker allocates a buffer folio in the
+&gt; &gt;     swap cache, and the allocation path counts that folio as a refault.
+&gt; &gt;
+&gt; &gt;   - Lost eviction cookie at reclaim: adding the buffer to the swap cache
+&gt; &gt;     overwrites the slot&#x27;s shadow, so the original cookie is lost; when the
+&gt; &gt;     buffer folio is finally reclaimed a fresh, inaccurate cookie is minted
+&gt; &gt;     in its place.
+&gt; &gt;
+&gt; &gt; This series preserves the shadow within zswap itself, without any new
+&gt; &gt; swap-table or swap-slot state. At writeback, instead of erasing the freed
+&gt; &gt; zswap entry, the captured shadow is parked in the zswap tree in its place,
+&gt; &gt; so it outlives the writeback buffer folio.
+&gt; &gt;
+&gt; &gt; Finally, the refault evaluation is moved out of the swap-cache allocator
+&gt; &gt; into the swap-in callers, so allocating the writeback buffer is no longer
+&gt; &gt; miscounted as a refault.
+&gt; &gt;
+&gt; &gt; Results
+&gt; &gt; -------
+&gt; &gt;
+&gt; &gt; Measured with a sysbench OLTP (MariaDB) workload in a memory cgroup sized
+&gt; &gt; so the dataset and InnoDB buffer pool both overcommit it, with the zswap
+&gt; &gt; shrinker on so entries are continuously written back to an NVMe swap
+&gt; &gt; device (classic LRU; MGLRU off). Anon workingset counters over each run,
+&gt; &gt; baseline vs this series, mean +/- stddev over 6 and 8 runs (runs where
+&gt; &gt; mysqld aborted, which happened on both kernels, are left out):
+&gt; &gt;
+&gt; &gt;   workingset_refault_anon   17.93M +/- 2.17M  -&gt;  12.70M +/- 1.08M   -29%
+&gt; &gt;   workingset_activate_anon   3.52M +/- 0.45M  -&gt;   1.03M +/- 0.09M   -71%
+&gt; &gt;   workingset_restore_anon     721k +/-  126k  -&gt;    153k +/-   18k   -79%
+&gt; &gt;
+&gt; &gt; Normalised per transaction, the reduction is -34%/-73%/-80%, while the
+&gt; &gt; swap work per transaction is unchanged (zswpwb -1%, pswpin -1%), so the
+&gt; &gt; reduction is not from doing less work. The run-to-run variance of these
+&gt; &gt; counters drops as well.
+&gt; &gt;
+&gt; &gt; Throughput is unaffected: transactions/s is 806 +/- 122 -&gt; 861 +/- 94,
+&gt; &gt; within the run-to-run variance.
+&gt; &gt;
+&gt;
+&gt; Hello Alexandre,
+&gt;
+&gt; Sorry I joined the discussion late again :P. was busy with a few other
+&gt; things. But as I took a look, this one is really not just a zswap problem.
+&gt;
+&gt; Swap readhead also suffers similiar problem
+
+Oh that&#x27;s interesting, indeed swap readhead folios get &quot;refaulted&quot;
+during readahead even before they are actually accessed. And if not
+accessed at all, they get a new eviction cookie when reclaimed.
+
+But then it&#x27;s all about what the cookie means: is it the time of last
+eviction from memory? Or last access?
+
+&gt; and about 3 years ago I
+&gt; tried to implemeted something like hold the shadow in page-&gt;index
+&gt; until the folio is added back to the VMA (actual fault) and it worked
+&gt; internally. Because when the folio is still in swap cache and being
+&gt; mappingless, it&#x27;s folio-&gt;index is compeletly idle. And given the fact
+&gt; that folio-&gt;index is suppose to mean the offset in the mapping, when
+&gt; the folio is in swap cache mapping, it&#x27;s offset is swap entry which is
+&gt; in folio-&gt;private already, folio-&gt;index then can be used for something
+&gt; else. IIRC that&#x27;s not hard to implement, but it might be a bit ugly
+&gt; unless we find good definitions for helpers and structs and need some
+&gt; smart tricks to handle a few corner cases. We moved away from that
+&gt; during the rebase because the gain was trivial for ZRAM, and since we
+&gt; mostly use ZRAM, we tried pushing that upstream, but it&#x27;s very
+&gt; outdated. But will something like that work better? And maybe we can
+&gt; work on a similar approach? So we can reuse it for both ZSWAP / common
+&gt; SWAP readahead.
+
+So I implemented this solution and I have to admit that it&#x27;s much
+cleaner, requiring fewer zswap additions and less zswap-specific code
+inside core mm.
+
+I can send an RFC and take the temperature if you want.
+
+Thanks,
+
+Alex
+
+&gt;
+&gt; Oh and, we need to carefully handle the usage of folio_add_lru(),
+&gt; refault evluation must be done before that. For readahead and folio to
+&gt; be actually installed later, we need folio_mark_accessex(). (This is
+&gt; somehow related to my recnent work with MGLRU-FG, but for now let&#x27;s
+&gt; just use folio_mark_access, later we can use a flag to tell LRU that
+&gt; it&#x27;s a mapped fault and not a common FD fault, LRU_REF_MAPPED there).
+&gt;</pre>
+</details>
+<a href="https://lore.kernel.org/r/CAEmasaWiGW5rQdFjs8Oq7N8XNjmwz_ts9o6=K1RFo24hSJdvMQ@mail.gmail.com" target="_blank" rel="noopener" class="lore-link">View on lore &#8599;</a>
+<div class="review-comment-signals">Signals: requested changes, suggested alternative approach</div>
 </div>
 </div>
 </div>
