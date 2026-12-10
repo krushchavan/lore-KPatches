@@ -4,7 +4,7 @@
   "url": "https://lore.kernel.org/all/20261207182441.2810512-3-kas@kernel.org/",
   "dates": {
     "2026-12-07": {
-      "report_file": "2026-12-07_ollama_llama3.1-8b.html",
+      "report_file": "2026-12-09_ollama_llama3.1-8b.html",
       "developer": "Kiryl Shutsemau",
       "reviews": [
         {
@@ -30,7 +30,7 @@
       "patch_summary": "This patch modifies the compaction_capture function in the Linux kernel's page allocation module to respect the ALLOC_NOFRAGMENT flag. When this flag is set, the function will not allow a request below the pageblock order to capture a page from another migratetype's block, preventing fragmentation and memory pollution. This change addresses an issue where unmovable pages in reclaimable blocks could prevent whole blocks from being freed, leading to performance degradation. The patch applies this rule by passing alloc_flags to the capture_control structure and checking for ALLOC_NOFRAGMENT before handing out pages."
     },
     "2026-12-08": {
-      "report_file": "2026-12-07_ollama_llama3.1-8b.html",
+      "report_file": "2026-12-09_ollama_llama3.1-8b.html",
       "developer": "Kiryl Shutsemau",
       "reviews": [
         {
@@ -46,6 +46,64 @@
           "reply_to": "Zi Yan",
           "message_date": "2026-12-08",
           "message_id": "95e45817-169a-43b2-af7f-61bf29336743@arm.com",
+          "analysis_source": "heuristic"
+        },
+        {
+          "author": "Kiryl (Meta) (author)",
+          "summary": "The author is addressing a concern about naming a new function to check if an allocation request should only claim pages of its own migratetype when ALLOC_NOFRAGMENT is set. The author has proposed the name 'own_migratetype_only' and is seeking feedback on whether this name is suitable.",
+          "sentiment": "NEUTRAL",
+          "sentiment_signals": [
+            "seeking_feedback",
+            "open_to_suggestions"
+          ],
+          "has_inline_review": false,
+          "tags_given": [],
+          "raw_body": "I tried, but I struggle to find a sensible name for it.\n\nown_migratetype_only() is the best I have so far. Other options I\nconsidered: fallback_too_small() and whole_block_only().\n\nAny better ideas?\n\nSomething like this:\n\ndiff --git a/mm/compaction.c b/mm/compaction.c\n--- a/mm/compaction.c\n+++ b/mm/compaction.c\n@@ -2378,8 +2378,7 @@ static enum compact_result __compact_finished(struct compact_control *cc)\n \t\t\treturn COMPACT_SUCCESS;\n #endif\n \t\t/* An ALLOC_NOFRAGMENT request may only claim a whole block */\n-\t\tif ((cc->alloc_flags & ALLOC_NOFRAGMENT) &&\n-\t\t    order < pageblock_order)\n+\t\tif (own_migratetype_only(cc->alloc_flags, order))\n \t\t\tcontinue;\n \n \t\t/*\ndiff --git a/mm/page_alloc.c b/mm/page_alloc.c\n--- a/mm/page_alloc.c\n+++ b/mm/page_alloc.c\n@@ -755,8 +755,8 @@ compaction_capture(struct capture_control *capc, struct page *page,\n \t * pageblock_order only its own migratetype, or a whole block to\n \t * claim. Do not hand out what they would refuse.\n \t */\n-\tif ((capc->alloc_flags & ALLOC_NOFRAGMENT) &&\n-\t    order < pageblock_order && migratetype != capc->migratetype)\n+\tif (migratetype != capc->migratetype &&\n+\t    own_migratetype_only(capc->alloc_flags, order))\n \t\treturn false;\n \n \t/*\n@@ -2413,7 +2413,7 @@ __rmqueue_claim(struct zone *zone, int order, int start_migratetype,\n \t * i.e. orders < pageblock_order. If there are no local zones free,\n \t * the zonelists will be reiterated without ALLOC_NOFRAGMENT.\n \t */\n-\tif (order < pageblock_order && alloc_flags & ALLOC_NOFRAGMENT)\n+\tif (own_migratetype_only(alloc_flags, order))\n \t\tmin_order = pageblock_order;\n \n \t/*\n@@ -3692,8 +3692,8 @@ bool __zone_watermark_ok_mt(struct zone *z, unsigned int order,\n \t\t\tcontinue;\n \n \t\tfor (mt = 0; mt < MIGRATE_PCPTYPES; mt++) {\n-\t\t\tif ((alloc_flags & ALLOC_NOFRAGMENT) &&\n-\t\t\t    mt != migratetype && o < pageblock_order)\n+\t\t\tif (mt != migratetype &&\n+\t\t\t    own_migratetype_only(alloc_flags, o))\n \t\t\t\tcontinue;\n \t\t\tif (!free_area_empty(area, mt))\n \t\t\t\treturn true;\n@@ -3724,8 +3724,7 @@ bool __zone_watermark_ok(struct zone *z, unsigned int order, unsigned long mark,\n \t\t\t long free_pages)\n {\n \t/* Serving an ALLOC_NOFRAGMENT request needs __zone_watermark_ok_mt() */\n-\tVM_WARN_ON_ONCE(order && order < pageblock_order &&\n-\t\t\t(alloc_flags & ALLOC_NOFRAGMENT));\n+\tVM_WARN_ON_ONCE(order && own_migratetype_only(alloc_flags, order));\n \treturn __zone_watermark_ok_mt(z, order, mark, highest_zoneidx,\n \t\t\t\t      alloc_flags & ~ALLOC_NOFRAGMENT,\n \t\t\t\t      free_pages, MIGRATE_MOVABLE);\ndiff --git a/mm/page_alloc.h b/mm/page_alloc.h\n--- a/mm/page_alloc.h\n+++ b/mm/page_alloc.h\n@@ -64,6 +64,17 @@\n /* Flags that mean GFP_ATOMIC */\n #define ALLOC_MASK_ATOMIC (ALLOC_NON_BLOCK|ALLOC_MIN_RESERVE)\n \n+/*\n+ * Under ALLOC_NOFRAGMENT, a free page below pageblock_order may serve only a\n+ * request of its own migratetype.  Taking it for another would mix types in\n+ * its block; another migratetype's page can be taken only as a whole block.\n+ */\n+static inline bool own_migratetype_only(unsigned int alloc_flags,\n+\t\t\t\t\tunsigned int order)\n+{\n+\treturn (alloc_flags & ALLOC_NOFRAGMENT) && order < pageblock_order;\n+}\n+\n /*\n  * Structure for holding the mostly immutable allocation parameters passed\n  * between functions involved in allocations, including the alloc_pages*\n-- \n  Kiryl Shutsemau / Kirill A. Shutemov",
+          "reply_to": "Zi Yan",
+          "message_date": "2026-12-08",
+          "message_id": "axgwtyQINYREl4M1@shutemov.name",
+          "analysis_source": "llm"
+        },
+        {
+          "author": "Zi Yan",
+          "summary": "Reviewer Zi Yan suggested revising the kernel-doc comment for no_partial_pageblock_steal() to clarify that under ALLOC_NOFRAGMENT, a request may not take part of another migratetype's pageblock and can only claim a whole free block at or above pageblock_order.\n\nThe reviewer noted that the patch makes compaction_capture() honour ALLOC_NOFRAGMENT correctly and did not raise any concerns.",
+          "sentiment": "NEUTRAL",
+          "sentiment_signals": [
+            "requested revision",
+            "kernel-doc comment",
+            "LGTM"
+          ],
+          "has_inline_review": false,
+          "tags_given": [
+            "Reviewed-by"
+          ],
+          "raw_body": "no_partial_pageblock_steal() and the kernel-doc can be revised\nto:\n\n/*\n * Under ALLOC_NOFRAGMENT, a request may not take part of another\n * migratetype's pageblock: that would mix types in the block.  It may\n * take another migratetype's free page only by claiming a whole free\n * block, i.e. at pageblock_order or above.\n */\n\n---\n\nLGTM.\n\nReviewed-by: Zi Yan <ziy@nvidia.com>\n\nBest Regards,\nYan, Zi",
+          "reply_to": "Kiryl (Meta)",
+          "message_date": "2026-12-08",
+          "message_id": "001A52F3-7B7D-416B-8AA6-125B554331B9@nvidia.com",
+          "analysis_source": "llm"
+        }
+      ],
+      "analysis_source": "llm-per-reviewer",
+      "patch_summary": "This patch modifies the compaction_capture function in the Linux kernel's page allocation module to respect the ALLOC_NOFRAGMENT flag. When this flag is set, the function will not allow a request below the pageblock order to capture a page from another migratetype's block, preventing fragmentation and memory pollution. This change addresses an issue where unmovable pages in reclaimable blocks could prevent whole blocks from being freed, leading to performance degradation. The patch applies this rule by passing alloc_flags to the capture_control structure and checking for ALLOC_NOFRAGMENT before handing out pages."
+    },
+    "2026-12-09": {
+      "report_file": "2026-12-09_ollama_llama3.1-8b.html",
+      "developer": "Kiryl Shutsemau",
+      "reviews": [
+        {
+          "author": "Harry Yoo",
+          "summary": "Gave Reviewed-by",
+          "sentiment": "POSITIVE",
+          "sentiment_signals": [],
+          "has_inline_review": false,
+          "tags_given": [
+            "Reviewed-by"
+          ],
+          "raw_body": "",
+          "reply_to": "Kiryl (Meta)",
+          "message_date": "2026-12-09",
+          "message_id": "axmArzXLaEZevTQ4@thinkstation",
           "analysis_source": "heuristic"
         }
       ],
