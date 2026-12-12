@@ -1,0 +1,33 @@
+{
+  "thread_id": "20261211-private-numa-nodes-v7-41-1be29f58c80f@gourry.net",
+  "subject": "[PATCH v7 41/65] mm/page_alloc: let MM callers select the local private zonelist",
+  "url": "https://lore.kernel.org/all/20261211-private-numa-nodes-v7-41-1be29f58c80f@gourry.net/",
+  "dates": {
+    "2026-12-11": {
+      "report_file": "2026-12-11_ollama_llama3.1-8b.html",
+      "developer": "Gregory Price",
+      "reviews": [
+        {
+          "author": "Gregory Relay",
+          "summary": "The reviewer noted that the introduction of ALLOC_ZONELIST_PRIVATE implies __GFP_NOMEMALLOC, which denies private request reserves to emergency consumers such as PF_MEMALLOC reclaim and OOM victims.",
+          "sentiment": "NEEDS_WORK",
+          "sentiment_signals": [
+            "denial of private request reserves",
+            "implied GFP flag"
+          ],
+          "has_inline_review": false,
+          "tags_given": [
+            "Reviewed-by"
+          ],
+          "raw_body": "From: \"Gregory Price (Meta)\" <gourry@gourry.net>\n\nAdd ALLOC_ZONELIST_PRIVATE, which selects the local private zonelist\nindependently of __GFP_THISNODE. __GFP_THISNODE still governs OOM\nbehavior separately.\n\nA private request names its node twice: the preferred node selects\nthat node's private zonelist, which holds only the node's own zones,\nand the nodemask names only that node. Warn if a caller breaks this.\nSince the zonelist is local-only, the slowpath dropping the nodemask\nof a non-blocking __GFP_HIGH request changes no placement.\n\nAllocations are otherwise still filtered by the task's cpuset.\n\nEmergency reserves let PF_MEMALLOC reclaim make progress, OOM victims\nexit and atomic allocations succeed. These consumers should never\nallocate from a private zonelist, so deny private request reserves.\n\nEnforce this via ALLOC_ZONELIST_PRIVATE implying __GFP_NOMEMALLOC.\nA non-blocking private request therefore also gets neither\nALLOC_NON_BLOCK nor ALLOC_HIGHATOMIC.\n\nA future user wanting atomic private allocations can justify dropping\nthis constraint. For now there are no users so this helps indicate\nthat someone is probably using N_MEMORY incorrectly.\n\nSigned-off-by: Gregory Price (Meta) <gourry@gourry.net>\n---\n mm/page_alloc.c | 18 ++++++++++++++++--\n mm/page_alloc.h | 15 +++++++++++++++\n 2 files changed, 31 insertions(+), 2 deletions(-)\n\ndiff --git a/mm/page_alloc.c b/mm/page_alloc.c\nindex dc9a7e8866b2..bc19caaa0852 100644\n--- a/mm/page_alloc.c\n+++ b/mm/page_alloc.c\n@@ -5164,7 +5164,7 @@ static inline bool prepare_alloc_pages(gfp_t gfp_mask, unsigned int order,\n \t\tunsigned int *alloc_flags)\n {\n \tac->highest_zoneidx = gfp_zone(gfp_mask);\n-\tac->zonelist = node_zonelist(preferred_nid, gfp_mask);\n+\tac->zonelist = select_zonelist(preferred_nid, gfp_mask, *alloc_flags);\n \tac->nodemask = nodemask;\n \tac->migratetype = gfp_migratetype(gfp_mask);\n \n@@ -5477,7 +5477,8 @@ struct page *__alloc_frozen_pages_noprof(gfp_t gfp, unsigned int order,\n \tunsigned int zonelist_iter_cookie;\n \n \t/* Other flags could be supported later if needed. */\n-\tif (WARN_ON(alloc_flags & ~(ALLOC_NOLOCK | ALLOC_NO_CODETAG)))\n+\tif (WARN_ON(alloc_flags & ~(ALLOC_NOLOCK | ALLOC_NO_CODETAG |\n+\t\t\t\t    ALLOC_ZONELIST_PRIVATE)))\n \t\treturn NULL;\n \n \tif (!alloc_order_allowed(gfp, order, alloc_flags))\n@@ -5494,6 +5495,18 @@ struct page *__alloc_frozen_pages_noprof(gfp_t gfp, unsigned int order,\n \t\tfastpath_alloc_flags |= ALLOC_WMARK_LOW;\n \t}\n \n+\t/*\n+\t * A private request allocates from the private zonelist of its\n+\t * preferred node, and its nodemask names only that node. Emergency\n+\t * reserves serve consumers that cannot reach private memory, so it\n+\t * gets none.\n+\t */\n+\tif (unlikely(alloc_flags & ALLOC_ZONELIST_PRIVATE)) {\n+\t\tVM_WARN_ON_ONCE(!nodemask || nodes_weight(*nodemask) != 1 ||\n+\t\t\t\t!node_isset(preferred_nid, *nodemask));\n+\t\tgfp |= __GFP_NOMEMALLOC;\n+\t}\n+\n \tgfp &= gfp_allowed_mask;\n \t/*\n \t * Apply scoped allocation constraints. This is mainly about GFP_NOFS\n@@ -5503,6 +5516,7 @@ struct page *__alloc_frozen_pages_noprof(gfp_t gfp, unsigned int order,\n \t * movable zones are not used during allocation.\n \t */\n \tgfp = current_gfp_context(gfp);\n+\n \talloc_gfp = gfp;\n \tzonelist_iter_cookie = zonelist_iter_sample();\n \tif (!prepare_alloc_pages(gfp, order, preferred_nid, nodemask, &ac,\ndiff --git a/mm/page_alloc.h b/mm/page_alloc.h\nindex 917653ae14a3..c0a0e6abe4cd 100644\n--- a/mm/page_alloc.h\n+++ b/mm/page_alloc.h\n@@ -56,6 +56,11 @@\n  * alloc_tag_sub_check().\n  */\n #define ALLOC_NO_CODETAG       0x1000\n+#ifdef CONFIG_NUMA\n+#define ALLOC_ZONELIST_PRIVATE 0x2000\t/* use the local private zonelist */\n+#else\n+#define ALLOC_ZONELIST_PRIVATE 0x0\n+#endif\n \n /* Flags that allow allocations below the min watermark. */\n #define ALLOC_RESERVES (ALLOC_MIN_RESERVE|ALLOC_HIGHATOMIC|ALLOC_OOM)\n@@ -100,6 +105,16 @@ struct alloc_context {\n \tunsigned int reclaim_compact_order;\n };\n \n+static inline struct zonelist *\n+select_zonelist(int nid, gfp_t gfp, unsigned int alloc_flags)\n+{\n+#ifdef CONFIG_NUMA\n+\tif (alloc_flags & ALLOC_ZONELIST_PRIVATE)\n+\t\treturn &NODE_DATA(nid)->node_zonelists[ZONELIST_PRIVATE];\n+#endif\n+\treturn node_zonelist(nid, gfp);\n+}\n+\n /*\n  * This function returns the order of a free page in the buddy system. In\n  * general, page_zone(page)->lock must be held by the caller to prevent the\n\n-- \n2.56.1",
+          "reply_to": "",
+          "message_date": "2026-12-11",
+          "message_id": "20261211-private-numa-nodes-v7-41-1be29f58c80f@gourry.net",
+          "analysis_source": "llm"
+        }
+      ],
+      "analysis_source": "llm-per-reviewer",
+      "patch_summary": "This patch introduces a new flag ALLOC_ZONELIST_PRIVATE, which allows Memory Management (MM) callers to select the local private zonelist independently of __GFP_THISNODE. The private zonelist is used for allocations that name only one node and are not blocking or high-atomic. Emergency reserves are denied to consumers that use this flag. A future user wanting atomic private allocations can justify dropping this constraint, but currently there are no users."
+    }
+  }
+}

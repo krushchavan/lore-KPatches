@@ -1,0 +1,33 @@
+{
+  "thread_id": "20261211-private-numa-nodes-v7-43-1be29f58c80f@gourry.net",
+  "subject": "[PATCH v7 43/65] mm: fail private placement on exhaustion instead of OOM killing",
+  "url": "https://lore.kernel.org/all/20261211-private-numa-nodes-v7-43-1be29f58c80f@gourry.net/",
+  "dates": {
+    "2026-12-11": {
+      "report_file": "2026-12-11_ollama_llama3.1-8b.html",
+      "developer": "Gregory Price",
+      "reviews": [
+        {
+          "author": "Gregory Relay",
+          "summary": "The reviewer pointed out that exhausting a private pool does not indicate system-wide pressure and suggested that the patch should skip global OOM selection for private allocations, as killing the task would not release any of the pages.",
+          "sentiment": "NEEDS_WORK",
+          "sentiment_signals": [
+            "private_alloc_failed() flag",
+            "OOM handling"
+          ],
+          "has_inline_review": false,
+          "tags_given": [
+            "Reviewed-by"
+          ],
+          "raw_body": "From: \"Gregory Price (Meta)\" <gourry@gourry.net>\n\nExhausting a private pool does not indicate system-wide pressure. The\nfaulting task need not own the pages that filled the node, and killing\nit need not release any of those pages.\n\nSkip global OOM selection for private allocations and SIGBUS userland\nfaults that would have otherwise caused an OOM.\n\nKernel callers, including GUP and unshare, operate normally.\n\nSigned-off-by: Gregory Price (Meta) <gourry@gourry.net>\n---\n include/linux/sched.h |  1 +\n mm/internal.h         | 22 ++++++++++++++++++++++\n mm/memory.c           |  6 +++++-\n mm/page_alloc.c       |  7 +++++++\n mm/swap_state.c       |  3 +++\n 5 files changed, 38 insertions(+), 1 deletion(-)\n\ndiff --git a/include/linux/sched.h b/include/linux/sched.h\nindex adde12445b41..97f2ef76c454 100644\n--- a/include/linux/sched.h\n+++ b/include/linux/sched.h\n@@ -1387,6 +1387,7 @@ struct task_struct {\n \tshort\t\t\t\til_prev;\n \tu8\t\t\t\til_weight;\n \tshort\t\t\t\tpref_node_fork;\n+\tbool\t\t\t\tprivate_alloc_failed;\n #endif\n #ifdef CONFIG_NUMA_BALANCING\n \tint\t\t\t\tnuma_scan_seq;\ndiff --git a/mm/internal.h b/mm/internal.h\nindex 3113e10f6fc0..ac7bc0873ff4 100644\n--- a/mm/internal.h\n+++ b/mm/internal.h\n@@ -66,6 +66,28 @@ bool madvise_free_try_prepare_folio(struct folio *folio, int nr_mappings);\n void node_set_memory_state(int nid, unsigned long features);\n void node_clear_memory_state(int nid);\n \n+#ifdef CONFIG_NUMA\n+static inline bool private_alloc_failed(void)\n+{\n+\treturn current->private_alloc_failed;\n+}\n+\n+static inline void set_private_alloc_failed(bool failed)\n+{\n+\tif (in_task())\n+\t\tcurrent->private_alloc_failed = failed;\n+}\n+#else\n+static inline bool private_alloc_failed(void)\n+{\n+\treturn false;\n+}\n+\n+static inline void set_private_alloc_failed(bool failed)\n+{\n+}\n+#endif\n+\n /*\n  * Common memory is available to generic MM services. ZONE_DEVICE folios do\n  * not qualify even when their NUMA node is common.\ndiff --git a/mm/memory.c b/mm/memory.c\nindex 124b816b066c..17f41078b652 100644\n--- a/mm/memory.c\n+++ b/mm/memory.c\n@@ -7010,8 +7010,10 @@ vm_fault_t handle_mm_fault(struct vm_area_struct *vma, unsigned long address,\n \t * Enable the memcg OOM handling for faults triggered in user\n \t * space.  Kernel faults are handled more gracefully.\n \t */\n-\tif (flags & FAULT_FLAG_USER)\n+\tif (flags & FAULT_FLAG_USER) {\n \t\tmem_cgroup_enter_user_fault();\n+\t\tset_private_alloc_failed(false);\n+\t}\n \n \tlru_gen_enter_fault(vma);\n \n@@ -7038,6 +7040,8 @@ vm_fault_t handle_mm_fault(struct vm_area_struct *vma, unsigned long address,\n \n \tif (flags & FAULT_FLAG_USER) {\n \t\tmem_cgroup_exit_user_fault();\n+\t\tif (unlikely(ret & VM_FAULT_OOM) && private_alloc_failed())\n+\t\t\tret = (ret & ~VM_FAULT_OOM) | VM_FAULT_SIGBUS;\n \t\t/*\n \t\t * The task may have entered a memcg OOM situation but\n \t\t * if the allocation error was handled gracefully (no\ndiff --git a/mm/page_alloc.c b/mm/page_alloc.c\nindex 49fef3a6acfe..927059cdcffc 100644\n--- a/mm/page_alloc.c\n+++ b/mm/page_alloc.c\n@@ -4147,6 +4147,10 @@ __alloc_pages_may_oom(gfp_t gfp_mask, unsigned int order,\n \t * failures more gracefully we should just bail out here.\n \t */\n \n+\t/* Exhausting a private pool is not a system OOM. */\n+\tif (unlikely(ac->alloc_flags & ALLOC_ZONELIST_PRIVATE))\n+\t\tgoto out;\n+\n \t/* Exhausted what can be done so it's blame time */\n \tif (out_of_memory(&oc) ||\n \t    WARN_ON_ONCE_GFP(gfp_mask & __GFP_NOFAIL, gfp_mask)) {\n@@ -5190,6 +5194,9 @@ __alloc_pages_slowpath(gfp_t gfp_mask, unsigned int order,\n fail:\n \twarn_alloc(gfp_mask, ac->nodemask,\n \t\t\t\"page allocation failure: order:%u\", order);\n+\t/* Larger fault allocations can fall back to order 0. */\n+\tif (!order && (ac->alloc_flags & ALLOC_ZONELIST_PRIVATE))\n+\t\tset_private_alloc_failed(true);\n got_pg:\n \t/* A rebuild during the walk may have handed out an ineligible zone. */\n \tif (page && check_retry_zonelist(zonelist_iter_cookie)) {\ndiff --git a/mm/swap_state.c b/mm/swap_state.c\nindex 886b58bea86b..0ef795df4418 100644\n--- a/mm/swap_state.c\n+++ b/mm/swap_state.c\n@@ -802,6 +802,9 @@ static struct folio *swap_cache_read_folio_sync(swp_entry_t entry, gfp_t gfp,\n \tstruct swap_io_ctx ctx = {};\n \tstruct folio *folio;\n \n+\t/* A failure reading a neighbor must not decide the fault. */\n+\tif (unlikely(private_alloc_failed()))\n+\t\tset_private_alloc_failed(false);\n \tfolio = swap_cache_read_folio(&ctx, entry, gfp, mpol, ilx, false);\n \tswap_read_submit(&ctx);\n \treturn folio;\n\n-- \n2.56.1",
+          "reply_to": "",
+          "message_date": "2026-12-11",
+          "message_id": "20261211-private-numa-nodes-v7-43-1be29f58c80f@gourry.net",
+          "analysis_source": "llm"
+        }
+      ],
+      "analysis_source": "llm-per-reviewer",
+      "patch_summary": "This patch modifies the Linux kernel to handle private memory allocation failures differently than global out-of-memory (OOM) situations. When a task exhausts its private pool, it will fail the allocation instead of killing the task due to OOM. This change is intended to prevent unnecessary process termination when a task's private memory usage exceeds its allocated limits. The patch adds new flags and functions to track private allocation failures and modify the handling of user-space faults in the kernel."
+    }
+  }
+}

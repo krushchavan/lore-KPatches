@@ -44,6 +44,236 @@
       ],
       "analysis_source": "llm",
       "patch_summary": "This patch series refactors the page table walks for MADV_COLD and MADV_PAGEOUT to improve auditability and simplify control flow. The current implementation shares a single callback that handles various cases, including huge PMDs, PTE-mapped large folios, and deferred PAGEOUT reclaim. This makes it difficult to understand where the page-table lock is held. The series splits this callback into separate functions for each case, making the code more modular and easier to maintain."
+    },
+    "2026-12-09": {
+      "report_file": "2026-12-11_ollama_llama3.1-8b.html",
+      "developer": "Gregory Price",
+      "reviews": [
+        {
+          "author": "Gregory (Meta) (author)",
+          "summary": "The author acknowledged that the MADV_COLD and MADV_PAGEOUT page-walk callback is named after its PTE implementation, even though it serves both LRU operations as a PMD callback. The author agreed to rename it to madvise_lru_pmd_entry() before separating the PMD and PTE paths, with no functional change intended.",
+          "sentiment": "neutral",
+          "sentiment_signals": [
+            "acknowledged",
+            "agreed"
+          ],
+          "has_inline_review": false,
+          "tags_given": [],
+          "analysis_source": "llm",
+          "raw_body": "The MADV_COLD and MADV_PAGEOUT page-walk callback is named after its PTE\nimplementation even though it is registered as a PMD callback and serves\nboth LRU operations.\n\nRename it to madvise_lru_pmd_entry() before separating the PMD and PTE\npaths.\n\nNo functional change intended.\n\nReviewed-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>\nSigned-off-by: Gregory Price (Meta) <gourry@gourry.net>\n---\n mm/madvise.c | 7 +++----\n 1 file changed, 3 insertions(+), 4 deletions(-)\n\ndiff --git a/mm/madvise.c b/mm/madvise.c\nindex ff6486573e83..bbec43652cc1 100644\n--- a/mm/madvise.c\n+++ b/mm/madvise.c\n@@ -400,9 +400,8 @@ static void madvise_pageout_prep_folio(struct folio *folio)\n \t\t__folio_set_lru_refs(folio, refs >= LRU_REFS_WORKINGSET ? LRU_REFS_WORKINGSET : 0);\n }\n \n-static int madvise_cold_or_pageout_pte_range(pmd_t *pmd,\n-\t\t\t\tunsigned long addr, unsigned long end,\n-\t\t\t\tstruct mm_walk *walk)\n+static int madvise_lru_pmd_entry(pmd_t *pmd, unsigned long addr,\n+\t\tunsigned long end, struct mm_walk *walk)\n {\n \tstruct madvise_walk_private *private = walk->private;\n \tstruct mmu_gather *tlb = private->tlb;\n@@ -608,7 +607,7 @@ static int madvise_cold_or_pageout_pte_range(pmd_t *pmd,\n }\n \n static const struct mm_walk_ops cold_walk_ops = {\n-\t.pmd_entry = madvise_cold_or_pageout_pte_range,\n+\t.pmd_entry = madvise_lru_pmd_entry,\n \t.walk_lock = PGWALK_RDLOCK,\n };\n \n-- \n2.56.1",
+          "reply_to": "",
+          "message_date": "2026-12-09",
+          "message_id": "20261210031403.3567263-2-gourry@gourry.net",
+          "email": "gourry@gourry.net",
+          "is_maintainer": false
+        },
+        {
+          "author": "Gregory (Meta) (author)",
+          "summary": "The author addressed the concern that the huge-PMD and PTE paths of madvise_lru_pmd_entry() duplicate code for splitting a locked and referenced folio, by moving this sequence into a new function madvise_lru_split_folio(). The author confirmed no functional change is intended.",
+          "sentiment": "neutral",
+          "sentiment_signals": [
+            "acknowledged a technical issue",
+            "confirmed no functional change"
+          ],
+          "has_inline_review": false,
+          "tags_given": [],
+          "analysis_source": "llm",
+          "raw_body": "Both the huge-PMD and PTE paths of madvise_lru_pmd_entry() split a folio\nthey hold locked and referenced, then drop the lock and the reference,\nwith the same three calls open-coded at each site.\n\nMove that sequence into madvise_lru_split_folio(), which returns the\nresult of split_folio().\n\nNo functional change intended.\n\nSigned-off-by: Gregory Price (Meta) <gourry@gourry.net>\n---\n mm/madvise.c | 21 ++++++++++++---------\n 1 file changed, 12 insertions(+), 9 deletions(-)\n\ndiff --git a/mm/madvise.c b/mm/madvise.c\nindex e15d241f646f..bc3ff71c9f5e 100644\n--- a/mm/madvise.c\n+++ b/mm/madvise.c\n@@ -430,6 +430,16 @@ static bool madvise_lru_folio_is_filtered(struct folio *folio,\n \t       (pageout_anon_only && !folio_test_anon(folio));\n }\n \n+/* Split a locked and referenced folio, then drop the lock and reference. */\n+static int madvise_lru_split_folio(struct folio *folio)\n+{\n+\tint err = split_folio(folio);\n+\n+\tfolio_unlock(folio);\n+\tfolio_put(folio);\n+\treturn err;\n+}\n+\n static int madvise_lru_pmd_entry(pmd_t *pmd, unsigned long addr,\n \t\tunsigned long end, struct mm_walk *walk)\n {\n@@ -478,16 +488,11 @@ static int madvise_lru_pmd_entry(pmd_t *pmd, unsigned long addr,\n \t\t\tgoto huge_unlock;\n \n \t\tif (next - addr != HPAGE_PMD_SIZE) {\n-\t\t\tint err;\n-\n \t\t\tif (!folio_trylock(folio))\n \t\t\t\tgoto huge_unlock;\n \t\t\tfolio_get(folio);\n \t\t\tspin_unlock(ptl);\n-\t\t\terr = split_folio(folio);\n-\t\t\tfolio_unlock(folio);\n-\t\t\tfolio_put(folio);\n-\t\t\tif (!err)\n+\t\t\tif (!madvise_lru_split_folio(folio))\n \t\t\t\tgoto regular_folio;\n \t\t\treturn 0;\n \t\t}\n@@ -559,9 +564,7 @@ static int madvise_lru_pmd_entry(pmd_t *pmd, unsigned long addr,\n \t\t\t\tlazy_mmu_mode_disable();\n \t\t\t\tpte_unmap_unlock(start_pte, ptl);\n \t\t\t\tstart_pte = NULL;\n-\t\t\t\terr = split_folio(folio);\n-\t\t\t\tfolio_unlock(folio);\n-\t\t\t\tfolio_put(folio);\n+\t\t\t\terr = madvise_lru_split_folio(folio);\n \t\t\t\tstart_pte = pte =\n \t\t\t\t\tpte_offset_map_lock(mm, pmd, addr, &ptl);\n \t\t\t\tif (!start_pte)\n-- \n2.56.1",
+          "reply_to": "",
+          "message_date": "2026-12-09",
+          "message_id": "20261210031403.3567263-5-gourry@gourry.net",
+          "email": "gourry@gourry.net",
+          "is_maintainer": false
+        },
+        {
+          "author": "Gregory (Meta) (author)",
+          "summary": "The author addressed a concern about the handling of huge PMDs in madvise_lru_pmd_entry(), specifically that it was doing too much work between taking the PMD lock and splitting or advising the folio. The author moved the checks into a new function, madvise_lru_huge_pmd_folio(), which returns NULL when there is nothing to do, and moved the MADV_COLD young-bit clearing into madvise_cold_pmd(). The split stays in the caller, which owns the PMD lock that must be dropped before splitting. No functional change was intended.",
+          "sentiment": "neutral",
+          "sentiment_signals": [
+            "no functional change",
+            "new function to handle huge PMDs"
+          ],
+          "has_inline_review": false,
+          "tags_given": [],
+          "analysis_source": "llm",
+          "raw_body": "The huge-PMD branch of madvise_lru_pmd_entry() decides inline whether\nthe PMD maps a folio worth advising: it checks that the PMD is present,\nlooks up the folio and applies the shared filters, all between taking\nthe PMD lock and splitting or advising the folio.\n\nMove those checks into madvise_lru_huge_pmd_folio(), which returns NULL\nwhen there is nothing to do, and move the MADV_COLD young-bit clearing\ninto madvise_cold_pmd().\n\nThe split stays in the caller, which owns the PMD lock that must be\ndropped before splitting.\n\nNo functional change intended.\n\nSuggested-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>\nSigned-off-by: Gregory Price (Meta) <gourry@gourry.net>\n---\n mm/madvise.c | 55 +++++++++++++++++++++++++++++++++++-----------------\n 1 file changed, 37 insertions(+), 18 deletions(-)\n\ndiff --git a/mm/madvise.c b/mm/madvise.c\nindex bc3ff71c9f5e..37612ce7fba6 100644\n--- a/mm/madvise.c\n+++ b/mm/madvise.c\n@@ -440,6 +440,37 @@ static int madvise_lru_split_folio(struct folio *folio)\n \treturn err;\n }\n \n+#ifdef CONFIG_TRANSPARENT_HUGEPAGE\n+static void madvise_cold_pmd(struct mmu_gather *tlb, struct vm_area_struct *vma,\n+\t\tpmd_t *pmd, unsigned long addr, pmd_t orig_pmd)\n+{\n+\tif (!pmd_young(orig_pmd))\n+\t\treturn;\n+\n+\tpmdp_test_and_clear_young(vma, addr, pmd);\n+\ttlb_remove_pmd_tlb_entry(tlb, pmd, addr);\n+}\n+\n+/* Return the folio mapped by a huge PMD if it should be advised. */\n+static struct folio *madvise_lru_huge_pmd_folio(struct vm_area_struct *vma,\n+\t\tunsigned long addr, pmd_t orig_pmd, bool pageout_anon_only)\n+{\n+\tstruct folio *folio;\n+\n+\tif (unlikely(!pmd_present(orig_pmd))) {\n+\t\tVM_WARN_ON_ONCE(!pmd_is_valid_softleaf(orig_pmd));\n+\t\treturn NULL;\n+\t}\n+\n+\tfolio = vm_normal_folio_pmd(vma, addr, orig_pmd);\n+\tif (!folio || folio_is_zone_device(folio))\n+\t\treturn NULL;\n+\tif (madvise_lru_folio_is_filtered(folio, pageout_anon_only))\n+\t\treturn NULL;\n+\treturn folio;\n+}\n+#endif\n+\n static int madvise_lru_pmd_entry(pmd_t *pmd, unsigned long addr,\n \t\tunsigned long end, struct mm_walk *walk)\n {\n@@ -465,6 +496,7 @@ static int madvise_lru_pmd_entry(pmd_t *pmd, unsigned long addr,\n \tif (pmd_trans_huge(*pmd)) {\n \t\tpmd_t orig_pmd;\n \t\tunsigned long next = pmd_addr_end(addr, end);\n+\t\tconst bool spans_pmd = next - addr == HPAGE_PMD_SIZE;\n \n \t\ttlb_change_page_size(tlb, HPAGE_PMD_SIZE);\n \t\tptl = pmd_trans_huge_lock(pmd, vma);\n@@ -472,22 +504,12 @@ static int madvise_lru_pmd_entry(pmd_t *pmd, unsigned long addr,\n \t\t\treturn 0;\n \n \t\torig_pmd = *pmd;\n-\t\tif (unlikely(!pmd_present(orig_pmd))) {\n-\t\t\tVM_WARN_ON_ONCE(!pmd_is_valid_softleaf(orig_pmd));\n-\t\t\tgoto huge_unlock;\n-\t\t}\n-\n-\t\tfolio = vm_normal_folio_pmd(vma, addr, orig_pmd);\n+\t\tfolio = madvise_lru_huge_pmd_folio(vma, addr, orig_pmd,\n+\t\t\t\tpageout_anon_only);\n \t\tif (!folio)\n \t\t\tgoto huge_unlock;\n \n-\t\tif (folio_is_zone_device(folio))\n-\t\t\tgoto huge_unlock;\n-\n-\t\tif (madvise_lru_folio_is_filtered(folio, pageout_anon_only))\n-\t\t\tgoto huge_unlock;\n-\n-\t\tif (next - addr != HPAGE_PMD_SIZE) {\n+\t\tif (!spans_pmd) {\n \t\t\tif (!folio_trylock(folio))\n \t\t\t\tgoto huge_unlock;\n \t\t\tfolio_get(folio);\n@@ -497,11 +519,8 @@ static int madvise_lru_pmd_entry(pmd_t *pmd, unsigned long addr,\n \t\t\treturn 0;\n \t\t}\n \n-\t\tif (!pageout && pmd_young(orig_pmd)) {\n-\t\t\tpmdp_test_and_clear_young(vma, addr, pmd);\n-\t\t\ttlb_remove_pmd_tlb_entry(tlb, pmd, addr);\n-\t\t}\n-\n+\t\tif (!pageout)\n+\t\t\tmadvise_cold_pmd(tlb, vma, pmd, addr, orig_pmd);\n \t\tmadvise_lru_folio(folio, pageout, &folio_list);\n huge_unlock:\n \t\tspin_unlock(ptl);\n-- \n2.56.1",
+          "reply_to": "",
+          "message_date": "2026-12-09",
+          "message_id": "20261210031403.3567263-6-gourry@gourry.net",
+          "email": "gourry@gourry.net",
+          "is_maintainer": false
+        },
+        {
+          "author": "Gregory (Meta) (author)",
+          "summary": "The author addressed a concern about duplicated code in the huge-PMD and PTE paths by factoring common filtering and LRU operations into helpers, keeping the lock-before-reference sequence visible at each split site.",
+          "sentiment": "neutral",
+          "sentiment_signals": [
+            "factor",
+            "common"
+          ],
+          "has_inline_review": false,
+          "tags_given": [],
+          "analysis_source": "llm",
+          "raw_body": "The huge-PMD and PTE paths duplicate folio filtering, reference clearing,\ndeactivation and pageout isolation. Keeping both copies synchronized\nobscures the page-table-specific control flow.\n\nFactor the common filtering and LRU operation into helpers. Keep the\nlock-before-reference sequence visible at each split site because an early\nreference can prevent split_folio() from succeeding.\n\nAlso rename pageout_anon_only_filter to pageout_anon_only to match the\nhelper's parameter, and drop redundant parentheses from the file pageout\ncheck in madvise_pageout().\n\nNo functional change intended.\n\nReviewed-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>\nSigned-off-by: Gregory Price (Meta) <gourry@gourry.net>\n---\n mm/madvise.c | 73 +++++++++++++++++++++++++++-------------------------\n 1 file changed, 38 insertions(+), 35 deletions(-)\n\ndiff --git a/mm/madvise.c b/mm/madvise.c\nindex bbec43652cc1..c45a4945499e 100644\n--- a/mm/madvise.c\n+++ b/mm/madvise.c\n@@ -400,6 +400,36 @@ static void madvise_pageout_prep_folio(struct folio *folio)\n \t\t__folio_set_lru_refs(folio, refs >= LRU_REFS_WORKINGSET ? LRU_REFS_WORKINGSET : 0);\n }\n \n+static void madvise_lru_folio(struct folio *folio, bool pageout,\n+\t\tstruct list_head *folio_list)\n+{\n+\tmadvise_cold_prep_folio(folio);\n+\n+\tif (!pageout) {\n+\t\tfolio_deactivate(folio);\n+\t\treturn;\n+\t}\n+\n+\tif (!folio_isolate_lru(folio))\n+\t\treturn;\n+\tmadvise_pageout_prep_folio(folio);\n+\tif (folio_test_unevictable(folio))\n+\t\tfolio_putback_lru(folio);\n+\telse\n+\t\tlist_add(&folio->lru, folio_list);\n+}\n+\n+/*\n+ * Do not interfere with other mappings of the folio, and skip file folios\n+ * when only anonymous folios may be paged out.\n+ */\n+static bool madvise_lru_folio_is_filtered(struct folio *folio,\n+\t\tbool pageout_anon_only)\n+{\n+\treturn folio_maybe_mapped_shared(folio) ||\n+\t       (pageout_anon_only && !folio_test_anon(folio));\n+}\n+\n static int madvise_lru_pmd_entry(pmd_t *pmd, unsigned long addr,\n \t\tunsigned long end, struct mm_walk *walk)\n {\n@@ -412,15 +442,14 @@ static int madvise_lru_pmd_entry(pmd_t *pmd, unsigned long addr,\n \tspinlock_t *ptl;\n \tstruct folio *folio = NULL;\n \tLIST_HEAD(folio_list);\n-\tbool pageout_anon_only_filter;\n \tunsigned int batch_count = 0;\n+\tbool pageout_anon_only;\n \tint nr;\n \n \tif (fatal_signal_pending(current))\n \t\treturn -EINTR;\n-\n-\tpageout_anon_only_filter = pageout && !vma_is_anonymous(vma) &&\n-\t\t\t\t\t!can_do_file_pageout(vma);\n+\tpageout_anon_only = pageout && !vma_is_anonymous(vma) &&\n+\t\t\t    !can_do_file_pageout(vma);\n \n #ifdef CONFIG_TRANSPARENT_HUGEPAGE\n \tif (pmd_trans_huge(*pmd)) {\n@@ -446,11 +475,7 @@ static int madvise_lru_pmd_entry(pmd_t *pmd, unsigned long addr,\n \t\tif (folio_is_zone_device(folio))\n \t\t\tgoto huge_unlock;\n \n-\t\t/* Do not interfere with other mappings of this folio */\n-\t\tif (folio_maybe_mapped_shared(folio))\n-\t\t\tgoto huge_unlock;\n-\n-\t\tif (pageout_anon_only_filter && !folio_test_anon(folio))\n+\t\tif (madvise_lru_folio_is_filtered(folio, pageout_anon_only))\n \t\t\tgoto huge_unlock;\n \n \t\tif (next - addr != HPAGE_PMD_SIZE) {\n@@ -473,17 +498,7 @@ static int madvise_lru_pmd_entry(pmd_t *pmd, unsigned long addr,\n \t\t\ttlb_remove_pmd_tlb_entry(tlb, pmd, addr);\n \t\t}\n \n-\t\tmadvise_cold_prep_folio(folio);\n-\t\tif (pageout) {\n-\t\t\tif (folio_isolate_lru(folio)) {\n-\t\t\t\tmadvise_pageout_prep_folio(folio);\n-\t\t\t\tif (folio_test_unevictable(folio))\n-\t\t\t\t\tfolio_putback_lru(folio);\n-\t\t\t\telse\n-\t\t\t\t\tlist_add(&folio->lru, &folio_list);\n-\t\t\t}\n-\t\t} else\n-\t\t\tfolio_deactivate(folio);\n+\t\tmadvise_lru_folio(folio, pageout, &folio_list);\n huge_unlock:\n \t\tspin_unlock(ptl);\n \t\tif (pageout)\n@@ -537,9 +552,7 @@ static int madvise_lru_pmd_entry(pmd_t *pmd, unsigned long addr,\n \t\t\tif (nr < folio_nr_pages(folio)) {\n \t\t\t\tint err;\n \n-\t\t\t\tif (folio_maybe_mapped_shared(folio))\n-\t\t\t\t\tcontinue;\n-\t\t\t\tif (pageout_anon_only_filter && !folio_test_anon(folio))\n+\t\t\t\tif (madvise_lru_folio_is_filtered(folio, pageout_anon_only))\n \t\t\t\t\tcontinue;\n \t\t\t\tif (!folio_trylock(folio))\n \t\t\t\t\tcontinue;\n@@ -572,7 +585,7 @@ static int madvise_lru_pmd_entry(pmd_t *pmd, unsigned long addr,\n \t\t    folio_mapcount(folio) != folio_nr_pages(folio))\n \t\t\tcontinue;\n \n-\t\tif (pageout_anon_only_filter && !folio_test_anon(folio))\n+\t\tif (pageout_anon_only && !folio_test_anon(folio))\n \t\t\tcontinue;\n \n \t\tif (!pageout && pte_young(ptent)) {\n@@ -581,17 +594,7 @@ static int madvise_lru_pmd_entry(pmd_t *pmd, unsigned long addr,\n \t\t\ttlb_remove_tlb_entries(tlb, pte, nr, addr);\n \t\t}\n \n-\t\tmadvise_cold_prep_folio(folio);\n-\t\tif (pageout) {\n-\t\t\tif (folio_isolate_lru(folio)) {\n-\t\t\t\tmadvise_pageout_prep_folio(folio);\n-\t\t\t\tif (folio_test_unevictable(folio))\n-\t\t\t\t\tfolio_putback_lru(folio);\n-\t\t\t\telse\n-\t\t\t\t\tlist_add(&folio->lru, &folio_list);\n-\t\t\t}\n-\t\t} else\n-\t\t\tfolio_deactivate(folio);\n+\t\tmadvise_lru_folio(folio, pageout, &folio_list);\n \t}\n \n out:\n-- \n2.56.1",
+          "reply_to": "",
+          "message_date": "2026-12-09",
+          "message_id": "20261210031403.3567263-3-gourry@gourry.net",
+          "email": "gourry@gourry.net",
+          "is_maintainer": false
+        },
+        {
+          "author": "Gregory (Meta) (author)",
+          "summary": "The author addressed a concern about the PTE lock ownership and split retries in the original patch, explaining that they will move per-batch work into madvise_lru_pte_batch_locked(), which runs under the PTE lock and returns a folio that needs splitting locked and referenced. The author also clarified that no functional change is intended.",
+          "sentiment": "neutral",
+          "sentiment_signals": [
+            "clarification",
+            "no_change"
+          ],
+          "has_inline_review": false,
+          "tags_given": [],
+          "analysis_source": "llm",
+          "raw_body": "Each pass of the PTE loop validates the entry, batches the PTEs that\nmap one large folio, decides whether a partly mapped large folio must\nbe split, and ages or isolates the folio.\n\nThe split path also drops and retakes the PTE lock in the middle of\nthat sequence.\n\nMove the per-batch work into madvise_lru_pte_batch_locked(), which\nruns under the PTE lock and returns a folio that needs splitting locked\nand referenced.\n\nThe folio lookup goes into madvise_lru_pte_folio() and the MADV_COLD\nyoung-bit clearing into madvise_cold_ptes(). The loop drops the lock,\nsplits the folio and maps the PTE table again at the same address.\n\nNo functional change intended.\n\nSigned-off-by: Gregory Price (Meta) <gourry@gourry.net>\n---\n mm/madvise.c | 151 +++++++++++++++++++++++++++++----------------------\n 1 file changed, 86 insertions(+), 65 deletions(-)\n\ndiff --git a/mm/madvise.c b/mm/madvise.c\nindex 66c69d2b020f..39279154856e 100644\n--- a/mm/madvise.c\n+++ b/mm/madvise.c\n@@ -440,6 +440,77 @@ static int madvise_lru_split_folio(struct folio *folio)\n \treturn err;\n }\n \n+static void madvise_cold_ptes(struct mmu_gather *tlb,\n+\t\tstruct vm_area_struct *vma, pte_t *pte, unsigned long addr,\n+\t\tint nr, pte_t ptent)\n+{\n+\tif (!pte_young(ptent))\n+\t\treturn;\n+\n+\tclear_young_dirty_ptes(vma, addr, pte, nr, CYDP_CLEAR_YOUNG);\n+\ttlb_remove_tlb_entries(tlb, pte, nr, addr);\n+}\n+\n+/* Return the normal folio mapped by a present PTE, or NULL. */\n+static struct folio *madvise_lru_pte_folio(struct vm_area_struct *vma,\n+\t\tunsigned long addr, pte_t ptent)\n+{\n+\tstruct folio *folio;\n+\n+\tif (pte_none(ptent) || !pte_present(ptent))\n+\t\treturn NULL;\n+\n+\tfolio = vm_normal_folio(vma, addr, ptent);\n+\tif (!folio || folio_is_zone_device(folio))\n+\t\treturn NULL;\n+\treturn folio;\n+}\n+\n+/* Return a split candidate locked and referenced for use after the PTL drop. */\n+static struct folio *madvise_lru_pte_batch_locked(pte_t *pte,\n+\t\tunsigned long addr, unsigned long end, struct mm_walk *walk,\n+\t\tstruct list_head *folio_list, bool pageout_anon_only, int *nr)\n+{\n+\tconst struct madvise_walk_private *private = walk->private;\n+\tstruct vm_area_struct *vma = walk->vma;\n+\tpte_t ptent = ptep_get(pte);\n+\tstruct folio *folio;\n+\n+\t*nr = 1;\n+\tfolio = madvise_lru_pte_folio(vma, addr, ptent);\n+\tif (!folio)\n+\t\treturn NULL;\n+\n+\t/* Split a large folio that the range only partly maps. */\n+\tif (folio_test_large(folio)) {\n+\t\t*nr = madvise_folio_pte_batch(addr, end, folio, pte, &ptent);\n+\t\tif (*nr < folio_nr_pages(folio)) {\n+\t\t\tif (madvise_lru_folio_is_filtered(folio, pageout_anon_only))\n+\t\t\t\treturn NULL;\n+\t\t\tif (!folio_trylock(folio))\n+\t\t\t\treturn NULL;\n+\t\t\tfolio_get(folio);\n+\t\t\treturn folio;\n+\t\t}\n+\t}\n+\n+\t/*\n+\t * Skip non-LRU folios and folios mapped elsewhere. A large folio here\n+\t * is fully mapped, so it is exclusive if its mapcount equals its page\n+\t * count.\n+\t */\n+\tif (!folio_test_lru(folio) ||\n+\t    folio_mapcount(folio) != folio_nr_pages(folio))\n+\t\treturn NULL;\n+\tif (pageout_anon_only && !folio_test_anon(folio))\n+\t\treturn NULL;\n+\n+\tif (!private->pageout)\n+\t\tmadvise_cold_ptes(private->tlb, vma, pte, addr, *nr, ptent);\n+\tmadvise_lru_folio(folio, private->pageout, folio_list);\n+\treturn NULL;\n+}\n+\n #ifdef CONFIG_TRANSPARENT_HUGEPAGE\n static void madvise_cold_pmd(struct mmu_gather *tlb, struct vm_area_struct *vma,\n \t\tpmd_t *pmd, unsigned long addr, pmd_t orig_pmd)\n@@ -535,7 +606,7 @@ static int madvise_lru_pmd_entry(pmd_t *pmd, unsigned long addr,\n \tbool pageout = private->pageout;\n \tstruct mm_struct *mm = tlb->mm;\n \tstruct vm_area_struct *vma = walk->vma;\n-\tpte_t *start_pte, *pte, ptent;\n+\tpte_t *start_pte, *pte;\n \tspinlock_t *ptl;\n \tstruct folio *folio = NULL;\n \tLIST_HEAD(folio_list);\n@@ -559,9 +630,6 @@ static int madvise_lru_pmd_entry(pmd_t *pmd, unsigned long addr,\n \tflush_tlb_batched_pending(mm);\n \tlazy_mmu_mode_enable();\n \tfor (; addr < end; pte += nr, addr += nr * PAGE_SIZE) {\n-\t\tnr = 1;\n-\t\tptent = ptep_get(pte);\n-\n \t\tif (++batch_count == SWAP_CLUSTER_MAX) {\n \t\t\tbatch_count = 0;\n \t\t\tif (need_resched()) {\n@@ -572,69 +640,22 @@ static int madvise_lru_pmd_entry(pmd_t *pmd, unsigned long addr,\n \t\t\t}\n \t\t}\n \n-\t\tif (pte_none(ptent))\n-\t\t\tcontinue;\n-\n-\t\tif (!pte_present(ptent))\n+\t\tfolio = madvise_lru_pte_batch_locked(pte, addr, end, walk,\n+\t\t\t\t&folio_list, pageout_anon_only, &nr);\n+\t\tif (!folio)\n \t\t\tcontinue;\n \n-\t\tfolio = vm_normal_folio(vma, addr, ptent);\n-\t\tif (!folio || folio_is_zone_device(folio))\n-\t\t\tcontinue;\n-\n-\t\t/*\n-\t\t * If we encounter a large folio, only split it if it is not\n-\t\t * fully mapped within the range we are operating on. Otherwise\n-\t\t * leave it as is so that it can be swapped out whole. If we\n-\t\t * fail to split a folio, leave it in place and advance to the\n-\t\t * next pte in the range.\n-\t\t */\n-\t\tif (folio_test_large(folio)) {\n-\t\t\tnr = madvise_folio_pte_batch(addr, end, folio, pte, &ptent);\n-\t\t\tif (nr < folio_nr_pages(folio)) {\n-\t\t\t\tint err;\n-\n-\t\t\t\tif (madvise_lru_folio_is_filtered(folio, pageout_anon_only))\n-\t\t\t\t\tcontinue;\n-\t\t\t\tif (!folio_trylock(folio))\n-\t\t\t\t\tcontinue;\n-\t\t\t\tfolio_get(folio);\n-\t\t\t\tlazy_mmu_mode_disable();\n-\t\t\t\tpte_unmap_unlock(start_pte, ptl);\n-\t\t\t\tstart_pte = NULL;\n-\t\t\t\terr = madvise_lru_split_folio(folio);\n-\t\t\t\tstart_pte = pte =\n-\t\t\t\t\tpte_offset_map_lock(mm, pmd, addr, &ptl);\n-\t\t\t\tif (!start_pte)\n-\t\t\t\t\tbreak;\n-\t\t\t\tflush_tlb_batched_pending(mm);\n-\t\t\t\tlazy_mmu_mode_enable();\n-\t\t\t\tif (!err)\n-\t\t\t\t\tnr = 0;\n-\t\t\t\tcontinue;\n-\t\t\t}\n-\t\t}\n-\n-\t\t/*\n-\t\t * Do not interfere with other mappings of this folio and\n-\t\t * non-LRU folio. If we have a large folio at this point, we\n-\t\t * know it is fully mapped so if its mapcount is the same as its\n-\t\t * number of pages, it must be exclusive.\n-\t\t */\n-\t\tif (!folio_test_lru(folio) ||\n-\t\t    folio_mapcount(folio) != folio_nr_pages(folio))\n-\t\t\tcontinue;\n-\n-\t\tif (pageout_anon_only && !folio_test_anon(folio))\n-\t\t\tcontinue;\n-\n-\t\tif (!pageout && pte_young(ptent)) {\n-\t\t\tclear_young_dirty_ptes(vma, addr, pte, nr,\n-\t\t\t\t\t       CYDP_CLEAR_YOUNG);\n-\t\t\ttlb_remove_tlb_entries(tlb, pte, nr, addr);\n-\t\t}\n-\n-\t\tmadvise_lru_folio(folio, pageout, &folio_list);\n+\t\tlazy_mmu_mode_disable();\n+\t\tpte_unmap_unlock(start_pte, ptl);\n+\t\tstart_pte = NULL;\n+\t\tif (!madvise_lru_split_folio(folio))\n+\t\t\tnr = 0;\n+\t\tstart_pte = pte_offset_map_lock(mm, pmd, addr, &ptl);\n+\t\tif (!start_pte)\n+\t\t\tbreak;\n+\t\tpte = start_pte;\n+\t\tflush_tlb_batched_pending(mm);\n+\t\tlazy_mmu_mode_enable();\n \t}\n \n out:\n-- \n2.56.1",
+          "reply_to": "",
+          "message_date": "2026-12-09",
+          "message_id": "20261210031403.3567263-8-gourry@gourry.net",
+          "email": "gourry@gourry.net",
+          "is_maintainer": false
+        },
+        {
+          "author": "Gregory (Meta) (author)",
+          "summary": "The author addressed a concern about the open-coded check for valid PMD softleaf entries, agreeing that pmd_is_valid_softleaf() should be used instead to follow the central definition of valid PMD softleaf entries. No functional change is intended.",
+          "sentiment": "positive",
+          "sentiment_signals": [
+            "agreement with feedback",
+            "no functional change"
+          ],
+          "has_inline_review": false,
+          "tags_given": [],
+          "analysis_source": "llm",
+          "raw_body": "A non-present huge PMD must contain a software leaf type supported at\nPMD level. The open-coded check names the currently supported migration\nand device-private entries instead of expressing that invariant.\n\nUse pmd_is_valid_softleaf() so the validation follows the central\ndefinition of valid PMD softleaf entries.\n\nNo functional change intended.\n\nReviewed-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>\nSigned-off-by: Gregory Price (Meta) <gourry@gourry.net>\n---\n mm/madvise.c | 3 +--\n 1 file changed, 1 insertion(+), 2 deletions(-)\n\ndiff --git a/mm/madvise.c b/mm/madvise.c\nindex c45a4945499e..e15d241f646f 100644\n--- a/mm/madvise.c\n+++ b/mm/madvise.c\n@@ -463,8 +463,7 @@ static int madvise_lru_pmd_entry(pmd_t *pmd, unsigned long addr,\n \n \t\torig_pmd = *pmd;\n \t\tif (unlikely(!pmd_present(orig_pmd))) {\n-\t\t\tVM_WARN_ON_ONCE(!pmd_is_migration_entry(orig_pmd) &&\n-\t\t\t\t\t!pmd_is_device_private_entry(orig_pmd));\n+\t\t\tVM_WARN_ON_ONCE(!pmd_is_valid_softleaf(orig_pmd));\n \t\t\tgoto huge_unlock;\n \t\t}\n \n-- \n2.56.1",
+          "reply_to": "",
+          "message_date": "2026-12-09",
+          "message_id": "20261210031403.3567263-4-gourry@gourry.net",
+          "email": "gourry@gourry.net",
+          "is_maintainer": false
+        },
+        {
+          "author": "Gregory (Meta) (author)",
+          "summary": "The author addressed a concern about the PTE loop's scan being broken up by lock drops, explaining that they moved the scan into madvise_lru_pte_range_locked() which runs entirely under the PTE lock and stops at either a folio to split or the reschedule point. The author confirmed no functional change is intended.",
+          "sentiment": "positive",
+          "sentiment_signals": [
+            "no functional change intended"
+          ],
+          "has_inline_review": false,
+          "tags_given": [],
+          "analysis_source": "llm",
+          "raw_body": "The PTE loop's scan is broken up by the two places that drop the\nPTE lock: the periodic reschedule and the large-folio split.\n\nMove the scan into madvise_lru_pte_range_locked(), which runs\nentirely under the lock and stops either at a folio to split or\nat the reschedule point.\n\nBoth lock drops now happen in madvise_lru_pmd_entry(), which restarts\nthe scan where the helper stopped, or past the folio's PTE batch if\nsplitting it failed.\n\nNo functional change intended.\n\nSigned-off-by: Gregory Price (Meta) <gourry@gourry.net>\n---\n mm/madvise.c | 67 ++++++++++++++++++++++++++++++++--------------------\n 1 file changed, 42 insertions(+), 25 deletions(-)\n\ndiff --git a/mm/madvise.c b/mm/madvise.c\nindex 39279154856e..f79c2015a49a 100644\n--- a/mm/madvise.c\n+++ b/mm/madvise.c\n@@ -598,6 +598,33 @@ static bool madvise_lru_huge_pmd(pmd_t *pmd, unsigned long addr,\n }\n #endif\n \n+/*\n+ * Scan PTEs under the PTE lock until a folio needs splitting, and return it\n+ * locked and referenced. Return NULL at the end of the range, or earlier\n+ * when the caller should reschedule. *addr is left at the PTE where the\n+ * scan stopped.\n+ */\n+static struct folio *madvise_lru_pte_range_locked(pte_t *pte,\n+\t\tunsigned long *addr, unsigned long end, struct mm_walk *walk,\n+\t\tstruct list_head *folio_list, bool pageout_anon_only, int *nr,\n+\t\tunsigned int *batch_count)\n+{\n+\tstruct folio *folio;\n+\n+\tfor (; *addr < end; pte += *nr, *addr += *nr * PAGE_SIZE) {\n+\t\tif (++(*batch_count) == SWAP_CLUSTER_MAX) {\n+\t\t\t*batch_count = 0;\n+\t\t\tif (need_resched())\n+\t\t\t\treturn NULL;\n+\t\t}\n+\t\tfolio = madvise_lru_pte_batch_locked(pte, *addr, end, walk,\n+\t\t\t\tfolio_list, pageout_anon_only, nr);\n+\t\tif (folio)\n+\t\t\treturn folio;\n+\t}\n+\treturn NULL;\n+}\n+\n static int madvise_lru_pmd_entry(pmd_t *pmd, unsigned long addr,\n \t\tunsigned long end, struct mm_walk *walk)\n {\n@@ -629,34 +656,24 @@ static int madvise_lru_pmd_entry(pmd_t *pmd, unsigned long addr,\n \t\tgoto out;\n \tflush_tlb_batched_pending(mm);\n \tlazy_mmu_mode_enable();\n-\tfor (; addr < end; pte += nr, addr += nr * PAGE_SIZE) {\n-\t\tif (++batch_count == SWAP_CLUSTER_MAX) {\n-\t\t\tbatch_count = 0;\n-\t\t\tif (need_resched()) {\n-\t\t\t\tlazy_mmu_mode_disable();\n-\t\t\t\tpte_unmap_unlock(start_pte, ptl);\n-\t\t\t\tcond_resched();\n-\t\t\t\tgoto restart;\n-\t\t\t}\n-\t\t}\n-\n-\t\tfolio = madvise_lru_pte_batch_locked(pte, addr, end, walk,\n-\t\t\t\t&folio_list, pageout_anon_only, &nr);\n-\t\tif (!folio)\n-\t\t\tcontinue;\n-\n+\tfolio = madvise_lru_pte_range_locked(pte, &addr, end, walk,\n+\t\t\t&folio_list, pageout_anon_only, &nr, &batch_count);\n+\tif (!folio && addr < end) {\n \t\tlazy_mmu_mode_disable();\n \t\tpte_unmap_unlock(start_pte, ptl);\n-\t\tstart_pte = NULL;\n-\t\tif (!madvise_lru_split_folio(folio))\n-\t\t\tnr = 0;\n-\t\tstart_pte = pte_offset_map_lock(mm, pmd, addr, &ptl);\n-\t\tif (!start_pte)\n-\t\t\tbreak;\n-\t\tpte = start_pte;\n-\t\tflush_tlb_batched_pending(mm);\n-\t\tlazy_mmu_mode_enable();\n+\t\tcond_resched();\n+\t\tgoto restart;\n \t}\n+\tif (!folio)\n+\t\tgoto out;\n+\n+\tlazy_mmu_mode_disable();\n+\tpte_unmap_unlock(start_pte, ptl);\n+\tstart_pte = NULL;\n+\tif (!madvise_lru_split_folio(folio))\n+\t\tnr = 0;\n+\taddr += nr * PAGE_SIZE;\n+\tgoto restart;\n \n out:\n \tif (start_pte) {\n-- \n2.56.1",
+          "reply_to": "",
+          "message_date": "2026-12-09",
+          "message_id": "20261210031403.3567263-9-gourry@gourry.net",
+          "email": "gourry@gourry.net",
+          "is_maintainer": false
+        },
+        {
+          "author": "Gregory (Meta) (author)",
+          "summary": "The author addressed a concern about the complexity of finding where the PTE lock is held in madvise_lru_pmd_entry(). They moved the PTE path into madvise_lru_pte_range(), which takes the lock at the top of each pass and drops it before splitting or rescheduling. No functional change was intended.",
+          "sentiment": "neutral",
+          "sentiment_signals": [
+            "no functional change",
+            "moved code to a new function"
+          ],
+          "has_inline_review": false,
+          "tags_given": [],
+          "analysis_source": "llm",
+          "raw_body": "madvise_lru_pmd_entry() maps and unmaps the PTE table through a\nrestart label and an out label, so finding where the PTE lock is\nheld means following every goto.\n\nMove the PTE path into madvise_lru_pte_range(), whose loop takes\nthe lock at the top of each pass and drops it before splitting or\nrescheduling.\n\nmadvise_lru_pmd_entry() now only checks for a fatal signal, computes\nthe anon-only filter and dispatches to the huge-PMD or PTE path.\n\nNo functional change intended.\n\nSigned-off-by: Gregory Price (Meta) <gourry@gourry.net>\n---\n mm/madvise.c | 91 +++++++++++++++++++++++++---------------------------\n 1 file changed, 44 insertions(+), 47 deletions(-)\n\ndiff --git a/mm/madvise.c b/mm/madvise.c\nindex f79c2015a49a..27e2ab72b312 100644\n--- a/mm/madvise.c\n+++ b/mm/madvise.c\n@@ -625,64 +625,61 @@ static struct folio *madvise_lru_pte_range_locked(pte_t *pte,\n \treturn NULL;\n }\n \n-static int madvise_lru_pmd_entry(pmd_t *pmd, unsigned long addr,\n-\t\tunsigned long end, struct mm_walk *walk)\n+static void madvise_lru_pte_range(pmd_t *pmd, unsigned long addr,\n+\t\tunsigned long end, struct mm_walk *walk,\n+\t\tbool pageout_anon_only)\n {\n-\tstruct madvise_walk_private *private = walk->private;\n-\tstruct mmu_gather *tlb = private->tlb;\n-\tbool pageout = private->pageout;\n-\tstruct mm_struct *mm = tlb->mm;\n-\tstruct vm_area_struct *vma = walk->vma;\n-\tpte_t *start_pte, *pte;\n-\tspinlock_t *ptl;\n-\tstruct folio *folio = NULL;\n+\tconst struct madvise_walk_private *private = walk->private;\n+\tstruct mm_struct *mm = private->tlb->mm;\n \tLIST_HEAD(folio_list);\n \tunsigned int batch_count = 0;\n-\tbool pageout_anon_only;\n+\tstruct folio *folio;\n+\tpte_t *start_pte;\n+\tspinlock_t *ptl;\n \tint nr;\n \n-\tif (fatal_signal_pending(current))\n-\t\treturn -EINTR;\n-\tpageout_anon_only = pageout && !vma_is_anonymous(vma) &&\n-\t\t\t    !can_do_file_pageout(vma);\n-\n-\tif (pmd_trans_huge(*pmd) &&\n-\t    madvise_lru_huge_pmd(pmd, addr, end, walk, pageout_anon_only))\n-\t\treturn 0;\n-\ttlb_change_page_size(tlb, PAGE_SIZE);\n-restart:\n-\tstart_pte = pte = pte_offset_map_lock(vma->vm_mm, pmd, addr, &ptl);\n-\tif (!start_pte)\n-\t\tgoto out;\n-\tflush_tlb_batched_pending(mm);\n-\tlazy_mmu_mode_enable();\n-\tfolio = madvise_lru_pte_range_locked(pte, &addr, end, walk,\n-\t\t\t&folio_list, pageout_anon_only, &nr, &batch_count);\n-\tif (!folio && addr < end) {\n+\ttlb_change_page_size(private->tlb, PAGE_SIZE);\n+\twhile (addr < end) {\n+\t\tstart_pte = pte_offset_map_lock(mm, pmd, addr, &ptl);\n+\t\tif (!start_pte)\n+\t\t\tbreak;\n+\t\tflush_tlb_batched_pending(mm);\n+\t\tlazy_mmu_mode_enable();\n+\t\tfolio = madvise_lru_pte_range_locked(start_pte, &addr, end,\n+\t\t\t\twalk, &folio_list, pageout_anon_only, &nr,\n+\t\t\t\t&batch_count);\n \t\tlazy_mmu_mode_disable();\n \t\tpte_unmap_unlock(start_pte, ptl);\n-\t\tcond_resched();\n-\t\tgoto restart;\n-\t}\n-\tif (!folio)\n-\t\tgoto out;\n-\n-\tlazy_mmu_mode_disable();\n-\tpte_unmap_unlock(start_pte, ptl);\n-\tstart_pte = NULL;\n-\tif (!madvise_lru_split_folio(folio))\n-\t\tnr = 0;\n-\taddr += nr * PAGE_SIZE;\n-\tgoto restart;\n \n-out:\n-\tif (start_pte) {\n-\t\tlazy_mmu_mode_disable();\n-\t\tpte_unmap_unlock(start_pte, ptl);\n+\t\tif (folio) {\n+\t\t\tif (!madvise_lru_split_folio(folio))\n+\t\t\t\tnr = 0;\n+\t\t\taddr += nr * PAGE_SIZE;\n+\t\t} else if (addr < end) {\n+\t\t\tcond_resched();\n+\t\t}\n \t}\n-\tif (pageout)\n+\tif (private->pageout)\n \t\treclaim_pages(&folio_list);\n \tcond_resched();\n+}\n+\n+static int madvise_lru_pmd_entry(pmd_t *pmd, unsigned long addr,\n+\t\tunsigned long next, struct mm_walk *walk)\n+{\n+\tconst struct madvise_walk_private *private = walk->private;\n+\tstruct vm_area_struct *vma = walk->vma;\n+\tbool pageout_anon_only;\n+\n+\tif (fatal_signal_pending(current))\n+\t\treturn -EINTR;\n+\tpageout_anon_only = private->pageout && !vma_is_anonymous(vma) &&\n+\t\t\t    !can_do_file_pageout(vma);\n+\n+\tif (pmd_trans_huge(*pmd) &&\n+\t    madvise_lru_huge_pmd(pmd, addr, next, walk, pageout_anon_only))\n+\t\treturn 0;\n+\tmadvise_lru_pte_range(pmd, addr, next, walk, pageout_anon_only);\n \n \treturn 0;\n }\n-- \n2.56.1",
+          "reply_to": "",
+          "message_date": "2026-12-09",
+          "message_id": "20261210031403.3567263-10-gourry@gourry.net",
+          "email": "gourry@gourry.net",
+          "is_maintainer": false
+        },
+        {
+          "author": "Gregory (Meta) (author)",
+          "summary": "The author is addressing a concern about the handling of huge PMDs in madvise_lru_pmd_entry(). They are moving this logic into a new function, madvise_lru_huge_pmd(), which takes the PMD lock and advises or splits the folio before reclaims. The new function returns false only when the caller must walk the new PTEs.",
+          "sentiment": "neutral",
+          "sentiment_signals": [
+            "acknowledged a technical issue",
+            "provided an explanation"
+          ],
+          "has_inline_review": false,
+          "tags_given": [],
+          "analysis_source": "llm",
+          "raw_body": "madvise_lru_pmd_entry() still handles a huge PMD inline, and jumps\ninto its PTE walk with a goto when the huge-PMD folio was split.\n\nThe PMD lock, the split and the reclaim of the advised folio all\nshare a function with the PTE-table loop.\n\nMove the huge-PMD path into madvise_lru_huge_pmd(), which takes the\nPMD lock, advises or splits the folio and reclaims, and returns false\nonly when the caller must walk the new PTEs.\n\nIt uses the end address passed by walk_pmd_range(), which is already\nclamped to the PMD boundary, instead of recomputing it.\n\nNo functional change intended.\n\nSigned-off-by: Gregory Price (Meta) <gourry@gourry.net>\n---\n mm/madvise.c | 97 +++++++++++++++++++++++++++++++---------------------\n 1 file changed, 58 insertions(+), 39 deletions(-)\n\ndiff --git a/mm/madvise.c b/mm/madvise.c\nindex 37612ce7fba6..66c69d2b020f 100644\n--- a/mm/madvise.c\n+++ b/mm/madvise.c\n@@ -469,6 +469,62 @@ static struct folio *madvise_lru_huge_pmd_folio(struct vm_area_struct *vma,\n \t\treturn NULL;\n \treturn folio;\n }\n+\n+/*\n+ * Return false only when the folio was split and the caller must walk the\n+ * new PTEs.\n+ */\n+static bool madvise_lru_huge_pmd(pmd_t *pmd, unsigned long addr,\n+\t\tunsigned long next, struct mm_walk *walk,\n+\t\tbool pageout_anon_only)\n+{\n+\tconst struct madvise_walk_private *private = walk->private;\n+\tconst bool spans_pmd = next - addr == HPAGE_PMD_SIZE;\n+\tstruct mmu_gather *tlb = private->tlb;\n+\tstruct vm_area_struct *vma = walk->vma;\n+\tbool pageout = private->pageout;\n+\tLIST_HEAD(folio_list);\n+\tstruct folio *folio;\n+\tspinlock_t *ptl;\n+\tpmd_t orig_pmd;\n+\n+\ttlb_change_page_size(tlb, HPAGE_PMD_SIZE);\n+\tptl = pmd_trans_huge_lock(pmd, vma);\n+\tif (!ptl)\n+\t\treturn true;\n+\n+\torig_pmd = *pmd;\n+\tfolio = madvise_lru_huge_pmd_folio(vma, addr, orig_pmd,\n+\t\t\tpageout_anon_only);\n+\tif (!folio)\n+\t\tgoto unlock;\n+\n+\tif (!spans_pmd) {\n+\t\tif (!folio_trylock(folio))\n+\t\t\tgoto unlock;\n+\t\tfolio_get(folio);\n+\t\tspin_unlock(ptl);\n+\t\treturn madvise_lru_split_folio(folio) != 0;\n+\t}\n+\n+\tif (!pageout)\n+\t\tmadvise_cold_pmd(tlb, vma, pmd, addr, orig_pmd);\n+\tmadvise_lru_folio(folio, pageout, &folio_list);\n+unlock:\n+\tspin_unlock(ptl);\n+\tif (pageout)\n+\t\treclaim_pages(&folio_list);\n+\tcond_resched();\n+\treturn true;\n+}\n+#else\n+/* pmd_trans_huge() is always false without THP, so this is never called. */\n+static bool madvise_lru_huge_pmd(pmd_t *pmd, unsigned long addr,\n+\t\tunsigned long next, struct mm_walk *walk,\n+\t\tbool pageout_anon_only)\n+{\n+\treturn false;\n+}\n #endif\n \n static int madvise_lru_pmd_entry(pmd_t *pmd, unsigned long addr,\n@@ -492,46 +548,9 @@ static int madvise_lru_pmd_entry(pmd_t *pmd, unsigned long addr,\n \tpageout_anon_only = pageout && !vma_is_anonymous(vma) &&\n \t\t\t    !can_do_file_pageout(vma);\n \n-#ifdef CONFIG_TRANSPARENT_HUGEPAGE\n-\tif (pmd_trans_huge(*pmd)) {\n-\t\tpmd_t orig_pmd;\n-\t\tunsigned long next = pmd_addr_end(addr, end);\n-\t\tconst bool spans_pmd = next - addr == HPAGE_PMD_SIZE;\n-\n-\t\ttlb_change_page_size(tlb, HPAGE_PMD_SIZE);\n-\t\tptl = pmd_trans_huge_lock(pmd, vma);\n-\t\tif (!ptl)\n-\t\t\treturn 0;\n-\n-\t\torig_pmd = *pmd;\n-\t\tfolio = madvise_lru_huge_pmd_folio(vma, addr, orig_pmd,\n-\t\t\t\tpageout_anon_only);\n-\t\tif (!folio)\n-\t\t\tgoto huge_unlock;\n-\n-\t\tif (!spans_pmd) {\n-\t\t\tif (!folio_trylock(folio))\n-\t\t\t\tgoto huge_unlock;\n-\t\t\tfolio_get(folio);\n-\t\t\tspin_unlock(ptl);\n-\t\t\tif (!madvise_lru_split_folio(folio))\n-\t\t\t\tgoto regular_folio;\n-\t\t\treturn 0;\n-\t\t}\n-\n-\t\tif (!pageout)\n-\t\t\tmadvise_cold_pmd(tlb, vma, pmd, addr, orig_pmd);\n-\t\tmadvise_lru_folio(folio, pageout, &folio_list);\n-huge_unlock:\n-\t\tspin_unlock(ptl);\n-\t\tif (pageout)\n-\t\t\treclaim_pages(&folio_list);\n-\t\tcond_resched();\n+\tif (pmd_trans_huge(*pmd) &&\n+\t    madvise_lru_huge_pmd(pmd, addr, end, walk, pageout_anon_only))\n \t\treturn 0;\n-\t}\n-\n-regular_folio:\n-#endif\n \ttlb_change_page_size(tlb, PAGE_SIZE);\n restart:\n \tstart_pte = pte = pte_offset_map_lock(vma->vm_mm, pmd, addr, &ptl);\n-- \n2.56.1",
+          "reply_to": "",
+          "message_date": "2026-12-09",
+          "message_id": "20261210031403.3567263-7-gourry@gourry.net",
+          "email": "gourry@gourry.net",
+          "is_maintainer": false
+        }
+      ],
+      "analysis_source": "llm-per-reviewer",
+      "patch_summary": "This patch refactors the page table walks for MADV_COLD and MADV_PAGEOUT to improve maintainability and auditability. The original callback handled multiple tasks, including huge PMDs, PTE-mapped large folios, ordinary PTEs, folio splitting, and deferred PAGEOUT reclaim. The series splits this callback into separate functions based on what each part owns, with no intended change in behavior. This refactoring makes it easier to understand the control flow and lock ownership for page-table walks."
+    },
+    "2026-12-11": {
+      "report_file": "2026-12-11_ollama_llama3.1-8b.html",
+      "developer": "Gregory Price",
+      "reviews": [
+        {
+          "author": "Lorenzo (ARM)",
+          "summary": "Gave Reviewed-by\n\nReviewer noted that the patch introduces a potential issue with error handling, where returning 0 to indicate an error is considered 'best-effort' but may lead to confusion.",
+          "sentiment": "needs_work",
+          "sentiment_signals": [
+            "potential issue with error handling"
+          ],
+          "has_inline_review": false,
+          "tags_given": [
+            "Reviewed-by"
+          ],
+          "analysis_source": "llm",
+          "raw_body": "Kinda weird semantics (already existing, not your fault) of error = return 0 :)\nbut I guess this is best-effort?",
+          "reply_to": "Gregory (Meta)",
+          "message_date": "2026-12-11",
+          "message_id": "axwhkXy68Op_xdnw@gremlin",
+          "email": "ljs@kernel.org",
+          "is_maintainer": false
+        },
+        {
+          "author": "Lorenzo (ARM)",
+          "summary": "Gave Reviewed-by",
+          "sentiment": "positive",
+          "sentiment_signals": [],
+          "has_inline_review": false,
+          "tags_given": [
+            "Reviewed-by"
+          ],
+          "analysis_source": "heuristic",
+          "raw_body": "",
+          "reply_to": "Gregory (Meta)",
+          "message_date": "2026-12-11",
+          "message_id": "axwm5xVLvhfI0Q4P@gremlin",
+          "email": "ljs@kernel.org",
+          "is_maintainer": false
+        },
+        {
+          "author": "Lorenzo (ARM)",
+          "summary": "Gave Reviewed-by",
+          "sentiment": "positive",
+          "sentiment_signals": [],
+          "has_inline_review": false,
+          "tags_given": [
+            "Reviewed-by"
+          ],
+          "analysis_source": "heuristic",
+          "raw_body": "",
+          "reply_to": "Gregory (Meta)",
+          "message_date": "2026-12-11",
+          "message_id": "axwn50dMVzxHpFpl@gremlin",
+          "email": "ljs@kernel.org",
+          "is_maintainer": false
+        }
+      ],
+      "analysis_source": "llm-per-reviewer",
+      "patch_summary": "This patch refactors the page table walks for MADV_COLD and MADV_PAGEOUT to improve maintainability and auditability. The original callback handled multiple tasks, including huge PMDs, PTE-mapped large folios, ordinary PTEs, folio splitting, and deferred PAGEOUT reclaim. The series splits this callback into separate functions based on what each part owns, with no intended change in behavior. This refactoring makes it easier to understand the control flow and lock ownership for page-table walks."
     }
   }
 }
