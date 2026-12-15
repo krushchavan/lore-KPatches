@@ -9,6 +9,33 @@
       "reviews": [],
       "analysis_source": "llm-chunked-no-replies",
       "patch_summary": "This patch modifies the NFS (Network File System) writepages loop to throttle writeback in all sync modes, not just WB_SYNC_NONE. The previous implementation only checked for congestion once on entry and did not account for cases where a writer could wait inside the loop without its own queued requests holding up the count. The patch introduces a new descriptor flag pg_throttle that tracks congested clients and sends pending writes to those clients before waiting. This approach ensures that writeback is throttled correctly in all sync modes, preventing potential issues with integrity writeback and ensuring safe behavior for WB_SYNC_ALL callers."
+    },
+    "2026-12-14": {
+      "report_file": "2026-12-14_ollama_llama3.1-8b.html",
+      "developer": "Jeff Layton",
+      "reviews": [
+        {
+          "author": "Tim Menninger",
+          "summary": "Reviewer Tim Menninger suggested adding tracepoints to make visible the cases where a congested client doesn't throttle the writer, specifically when a fatal signal or writeback error occurs, integrity writeback is used, and in nfs_flush_nowait() contexts.\n\nReviewer Tim Menninger noted that the current implementation of writeback throttling in nfs_writepages() has a flaw, allowing eager writers to bypass the congestion check and causing close() operations to wait behind tens of GB of other files' WRITEs for over 120 seconds. He suggested two possible solutions: either throttle the eager path of nfs_file_write() after filemap_fdatawrite_range(), or mark eager flushes on the wbc and let them take the wait as well.",
+          "sentiment": "NEEDS_WORK",
+          "sentiment_signals": [
+            "requested additional logging",
+            "requested changes",
+            "alternative solutions"
+          ],
+          "has_inline_review": true,
+          "tags_given": [
+            "Reviewed-by"
+          ],
+          "raw_body": "A tracepoint here and at the final send below, with the reason, would\nmake the cases where a congested client doesn't throttle the writer\nvisible: here, a fatal signal or a writeback error; at the final send,\nintegrity writeback (the eager-write gap below); and from 09/23, an\nnfs_flush_nowait() context.\n\n---\n\nI think write=eager gets past the new limit here. nfs_file_write()\ncalls filemap_fdatawrite_range() over just the bytes it wrote, which\nis WB_SYNC_ALL. For a write() of up to wsize, the request is still in\nthe descriptor when writeback_iter() runs out, so it goes out from the\nfinal nfs_pageio_complete(). pg_congested_clp then gets set, but this\ncheck is WB_SYNC_NONE only, so the writer returns without waiting.\n\"Integrity writeback goes on to wait for its own WRITEs\" holds for\nfsync/close, but not here: the eager caller doesn't wait at all.\n\nI applied the series to v7.4-rc6 (it applied cleanly) and ran buffered\nwriters with nconnect=16, write=eager and nfs_congestion_kb=262144:\n\n  - NFSv4.1 flexfiles, 16 threads x 4 GiB, 1 MiB seq: up to 49.8 GB\n    under writeback, WRITE queue time 1.7 s per op, close() p50 3.7 s\n    (3.5 s without the series). The DS accepted 1 MiB WRITEs, so each\n    write() was a single RPC: 65,536 WRITEs for 64 GiB.\n  - NFSv4.1 flexfiles, 96 threads, 64 KiB random: ~1.8 GB in writeback\n    throughout, about 7x nfs_congestion_kb.\n  - knfsd export rate-limited to ~470 MB/s (no pNFS), 16 threads x\n    1 GiB, 1 MiB seq: writeback grew steadily to 15.9 GB, WRITE queue\n    time 5.0 s.\n\nAt scale, this shows up as close() waiting behind tens of GB of other\nfiles' WRITEs, sometimes for over 120 s.\n\nTwo ways I can see to close it. One is to throttle in the eager path\nof nfs_file_write() after filemap_fdatawrite_range(); nfs_end_io_write()\nhas already run there, so no inode locks are held. The other is to\nmark eager flushes on the wbc and let them take this wait as well. A\nlocal version of the first, on the old per-folio counter, kept close()\nunder ~1.5 s at ~470 MB/s and above, with goodput within ~1%. Against\na 12 MB/s server close() still took ~20 s, since 256 MB is about 20 s\nof WRITEs there.\n\n-- \nTim Menninger <tmenninger@everpuredata.com>",
+          "reply_to": "Jeff Layton",
+          "message_date": "2026-12-14",
+          "message_id": "179728209130.3021263.18311408426546464086.b4-review@b4",
+          "analysis_source": "llm"
+        }
+      ],
+      "analysis_source": "llm-per-reviewer",
+      "patch_summary": "This patch modifies the NFS writepages loop to throttle writeback in sync modes, including WB_SYNC_NONE, by introducing a new descriptor flag pg_throttle and checking congestion after each folio. If a WRITE hits a congested client, the descriptor's requests are sent and then the caller waits on that client's waitqueue. The patch also removes the initial entry check for congestion and ensures that writeback_iter() releases its folio batch in case of a fatal signal. This change aims to prevent unbounded writeback and improve handling of congestion in NFS write operations."
     }
   }
 }

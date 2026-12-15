@@ -1,0 +1,71 @@
+{
+  "thread_id": "20261209193504.737094-1-shakeel.butt@linux.dev",
+  "subject": "[PATCH v2 0/4] mm, memcg: stop orphaned swap cache from using up memcg IDs",
+  "url": "https://lore.kernel.org/all/20261209193504.737094-1-shakeel.butt@linux.dev/",
+  "dates": {
+    "2026-12-15": {
+      "report_file": "2026-12-14_ollama_llama3.1-8b.html",
+      "developer": "Shakeel Butt",
+      "reviews": [
+        {
+          "author": "Kairui Song",
+          "summary": "Reviewer Kairui Song noted that swapped out shmem can pin the memcg ID, preventing it from being reclaimed until umount or swapoff, and suggested a different fix based on an existing patch series.\n\nReviewer Kairui Song expressed concerns that the patch may not cover all paths leading to orphaned swap cache and suggested a best-effort approach. They also proposed an alternative solution, reclaiming from the swap-cluster side by extending the existing per-device reclaim worker.",
+          "sentiment": "needs_work",
+          "sentiment_signals": [
+            "requested changes",
+            "alternative solution",
+            "concerns",
+            "suggested"
+          ],
+          "has_inline_review": false,
+          "tags_given": [
+            "Reviewed-by"
+          ],
+          "analysis_source": "llm",
+          "raw_body": "We had a similiar problem but with a different source, we are seening\nthat swapped out shmem pins the ID. And they can't be reclaimed, until\numount or swapoff, so I think the root fix should be something like:\nhttps://lore.kernel.org/linux-mm/20261209-b4-objcg-map-v1-0-a896dc7ca970@tencent.com/\n\nNot saying I'm agains your fix :-D, actually I agree with fixing it\nfirst. And orphaned swap cache is a problem, and we have another\nrelated report and fix attempt here:\nhttps://lore.kernel.org/linux-mm/20261014090821.227366-1-jiayuan.chen@linux.dev/\n\n---\n\nHmm, will this cover all paths that can leave orphaned swap cache?\nSeem not and this is best-effort?\n\nWhat about reclaiming from the swap-cluster side instead? The existing\nper-device reclaim worker could be extended from full_clusters to sweep\nin-use clusters with cache, just an idea though.",
+          "reply_to": "Shakeel Butt",
+          "message_date": "2026-12-15",
+          "message_id": "CAMgjq7BRTdtLZ5LEEA6vj7qu8jntt9DEuthjpViiiZCgwKEX=g@mail.gmail.com",
+          "email": "ryncsn@gmail.com",
+          "is_maintainer": false
+        }
+      ],
+      "analysis_source": "llm-per-reviewer",
+      "patch_summary": "This patch series addresses the issue of orphaned swap cache folios consuming memcg IDs on systems with a high rate of short-lived cgroups, leading to memory allocation failures. The patches aim to free up these IDs by fixing cases where the kernel fails to remove folios from the swap cache when their last reference or mapping is removed. This includes scenarios such as locked or writeback folios, unmapped folios during process exit, and reclaiming swapped-out pages for a process that has already exited. The patches also include testing in a virtual machine environment."
+    },
+    "2026-12-14": {
+      "report_file": "2026-12-14_ollama_llama3.1-8b.html",
+      "developer": "Shakeel Butt",
+      "reviews": [
+        {
+          "author": "Shakeel Butt (author)",
+          "summary": "Author acknowledged that the swapoff path needs to drop the per-vswap spinlock before calling try_to_unmap(), agreed to restructure in v2\n\nAuthor acknowledges that removing the private ID space would solve the issue, but this series focuses on addressing orphans themselves, which still consume memory and swap slots even without ID limit.\n\nAuthor acknowledged that the patch series addresses a race condition similar to patch 1, but believes it can be further improved by reducing unnecessary device walks.\n\nThe author acknowledges that there are missing paths in the patch series that leave an orphan behind and plans to add them in a future version.\n\nAuthor acknowledged that ID exhaustion is happening even when swap is mostly empty, proposed an alternative approach to patch 1 by moving the retry queue to the swap side and using a per-device bitmap, and plans to prototype this in v3.",
+          "sentiment": "needs_work",
+          "sentiment_signals": [
+            "acknowledged a fix is needed",
+            "agreed to restructure",
+            "acknowledges a fix is needed",
+            "series focuses on different aspect",
+            "acknowledged",
+            "improved",
+            "acknowledges missing code paths",
+            "plans to add more paths",
+            "acknowledged a problem",
+            "proposed an alternative solution"
+          ],
+          "has_inline_review": false,
+          "tags_given": [],
+          "analysis_source": "llm",
+          "raw_body": "+Jiayuan \n\nOn Tue, Dec 15, 2026 at 02:16:00AM +0800, Kairui Song wrote:\n[...]\n\n---\n\nHi Kairui,\n\nThanks for taking a look.\n\nYes, removing the private ID space, as your objcg map series does,\nwould stop the ID exhaustion no matter what holds the slots, shmem\nincluded. However this series is about the orphans themselves. Even\nwithout the ID limit they keep their memory and swap slots: Jiayuan's\nreport has 250 GiB and I am seeing couple of GiBs to tens of GiBs\nstuck in orphaned swap cache.\n\n---\n\nThanks for the pointer, I missed that thread. It is the same race as\npatch 1. This series retries only the slots of the folio that could\nnot be freed and walk the whole device only if the queue is full instead\nof walking it each time. Though I think even that can be improved. In\naddition the patches 2-4 cover additional sources upfront like migration\nand split, the KSM copy in do_swap_page(), and reclaim after the process has\nexited.\n\n[...]\n\n---\n\nSo, for the paths that are covered, the retry is not best effort i.e.\na folio is retried until it is freed and if the queue is full, a full\nsweep is done (which should find such folios). However there are\ndefinitely paths that are missing and leace an orphan behind. I did\nanother sweep and found that I missed __uprobe_write(), KSM's replace_page()\nfor folio under writeback, device-exclusive entries.\n\n---\n\nThat worker, like the allocator's reclaim of full clusters, only runs\nonce swap is more than half used. In our prod hosts, ID exhaustion is\nhappening even when swap is mostly empty.\n\nA walk over all in-use clusters also has to read every slot and look up\nevery folio still in the swap cache which we should avoid or should be\nvery rare. However I think if I move my patch 1's retry queue to the\nswap side by marking such folio's cluster in a per-device bitmap and have\na per-device worker walk only the marked clusters then that would work, no\nneed to handle fixed size queue (in my patch) and should be better than\nfull sweep. I will prototype this and if numbers look good, v3 will be\nthat.\n\nShakeel",
+          "reply_to": "Kairui Song",
+          "message_date": "2026-12-14",
+          "message_id": "ayBVKl-AGp1gMolk@linux.dev",
+          "email": "shakeel.butt@linux.dev",
+          "is_maintainer": false
+        }
+      ],
+      "analysis_source": "llm-per-reviewer",
+      "patch_summary": "This patch series addresses the issue of orphaned swap cache folios consuming memcg IDs on systems with a high rate of short-lived cgroups, leading to memory allocation failures. The patches aim to free up these IDs by fixing cases where the kernel fails to remove folios from the swap cache when their last reference or mapping is removed. This includes scenarios such as locked or writeback folios, unmapped folios during process exit, and reclaiming swapped-out pages for a process that has already exited. The patches also include testing in a virtual machine environment."
+    }
+  }
+}
