@@ -9,24 +9,59 @@
       "reviews": [
         {
           "author": "Shakeel Butt",
-          "summary": "Raised concerns about the lack of __GFP_NOWARN in the second allocation attempt and the potential consequences of returning NULL in the reclaim context. Suggested clarifying these points in the commit message.",
-          "sentiment": "neutral",
+          "summary": "Reviewer Shakeel Butt pointed out that the patch description does not provide information on the success rate of the second swap table allocation attempt, making it unclear whether skipping the retry is actually beneficial.\n\nReviewer Shakeel Butt noted that returning NULL or allocation failure from swap_cluster_populate() under PF_MEMALLOC could have consequences, and requested clarification on what would happen in this scenario.",
+          "sentiment": "needs_work",
           "sentiment_signals": [
-            "WAITING_FOR_REVIEW"
+            "lacking clarity",
+            "insufficient data",
+            "concern about potential consequences",
+            "request for clarification"
           ],
           "has_inline_review": false,
-          "tags_given": [],
+          "tags_given": [
+            "Reviewed-by"
+          ],
           "analysis_source": "llm",
-          "raw_body": "On Mon, Dec 14, 2026 at 06:17:28AM -0800, Joshua Hahn wrote:\n> When swap_cluster_populate() can't allocate a swap table atomically, it\n> drops the cluster locks and retries with GFP_KERNEL. Every caller of\n> shrink_folio_list() runs with PF_MEMALLOC set, though. In that context,\n> apart from waking kswapd, the retry can't do better than the atomic\n> attempt:\n> - Both attempts pass __GFP_HIGH | __GFP_NOMEMALLOC, so they get the same\n>   min / 2 watermark and no access to the PF_MEMALLOC reserves.\n> - __alloc_pages_slowpath() gives up before direct reclaim and compaction\n>   when PF_MEMALLOC is set, to avoid reclaim recursion.\n> \n> In theory, another task (e.g. kswapd) can free pages in the meantime,\n> which would let the second attempt succeed. But in a VM with\n> vm.defrag_mode=1, none of the ~160k fallback attempts under PF_MEMALLOC\n> succeeded.\n\nHere we know how many second attempts failed but no idea how many succeeded,\nright?\n\n> \n> Skip the retry under PF_MEMALLOC and put the cluster back on the free\n> list, as the existing failure path does. Callers outside of reclaim are\n> left unchanged and keep the fallback.\n> \n> Previously, the futile second attempt was made without __GFP_NOWARN,\n> and at Meta this led to O(100k) warnings per day across the fleet.\n\nI don't see __GFP_NOWARN in the second allocation attempt in latest mm tree.\n\n> \n> Signed-off-by: Joshua Hahn <joshua.hahnjy@gmail.com>\n> ---\n>  mm/swapfile.c | 12 +++++++++++-\n>  1 file changed, 11 insertions(+), 1 deletion(-)\n> \n> diff --git a/mm/swapfile.c b/mm/swapfile.c\n> index bad1e45878cc6..759bb5746aa11 100644\n> --- a/mm/swapfile.c\n> +++ b/mm/swapfile.c\n> @@ -570,7 +570,7 @@ static void swap_cluster_assert_empty(struct swap_cluster_info *ci,\n>  \n>  /*\n>   * Allocate swap table for one cluster. Attempt an atomic allocation first,\n> - * then fallback to sleeping allocation.\n> + * then fallback to sleeping allocation outside of reclaim.\n>   */\n>  static struct swap_cluster_info *\n>  swap_cluster_populate(struct swap_info_struct *si,\n> @@ -591,6 +591,16 @@ swap_cluster_populate(struct swap_info_struct *si,\n>  \t\t\t\t\t      __GFP_NOWARN, true))\n>  \t\treturn ci;\n>  \n> +\t/*\n> +\t * Under PF_MEMALLOC, the fallback can't reclaim and has the same\n> +\t * watermark as the atomic attempt, so it is unlikely to do better.\n> +\t */\n> +\tif (current->flags & PF_MEMALLOC) {\n> +\t\tmove_cluster(si, ci, &si->free_clusters, CLUSTER_FLAG_FREE);\n> +\t\tspin_unlock(&ci->lock);\n> +\t\treturn NULL;\n\nWhat's the consequence of returning NULL (or allocation failure) here?\n\nOverall I think this is fine as only swapon, hibernation and DRM shmem writeout\ncan call here outside of reclaim context. We just need to clarify in the commit\nmessage what's the worse that can happen with allocation failure here in the\nreclaim context.\n\n> +\t}\n> +\n>  \t/*\n>  \t * Try a sleep allocation. Each isolated free cluster may cause\n>  \t * a sleep allocation, but there is a limited number of them, so\n> -- \n> 2.53.1-Meta\n> \n\n",
+          "raw_body": "Here we know how many second attempts failed but no idea how many succeeded,\nright?\n\n---\n\nWhat's the consequence of returning NULL (or allocation failure) here?\n\nOverall I think this is fine as only swapon, hibernation and DRM shmem writeout\ncan call here outside of reclaim context. We just need to clarify in the commit\nmessage what's the worse that can happen with allocation failure here in the\nreclaim context.",
           "reply_to": "Joshua Hahn",
           "message_date": "2026-12-14",
-          "message_id": "",
+          "message_id": "ayAsfxOoj6oqo_Cq@linux.dev",
           "email": "shakeel.butt@linux.dev",
           "is_maintainer": false
         }
       ],
-      "analysis_source": "llm",
-      "patch_summary": "This patch modifies the swap cluster allocation logic to skip retrying under reclaim context, as the second attempt is unlikely to succeed due to shared watermark and PF_MEMALLOC restrictions."
+      "analysis_source": "llm-per-reviewer",
+      "patch_summary": "This patch prevents the Linux kernel from retrying swap table allocation when it fails in reclaim context. The original approach would attempt to allocate a swap table atomically, then fall back to a sleeping allocation if that failed. However, this fallback attempt is unlikely to succeed when reclaim is active because it has the same watermark as the atomic attempt and cannot reclaim pages. As a result, the patch skips the retry in reclaim context and puts the cluster back on the free list instead."
+    },
+    "2026-12-15": {
+      "report_file": "2026-12-15_ollama_llama3.1-8b.html",
+      "developer": "Joshua Hahn",
+      "reviews": [
+        {
+          "author": "Joshua Hahn (author)",
+          "summary": "Author acknowledged that the retry under PF_MEMALLOC is futile and agreed to skip it in v2, but didn't confirm whether a fix will be submitted soon.\n\nAuthor acknowledged that the retry under PF_MEMALLOC is futile and agreed to clarify the success rate in a future patch version.\n\nAuthor acknowledged a reviewer's concern that the patch doesn't address warnings under PF_MEMALLOC, and agreed to clarify this point in the next version.\n\nAuthor acknowledged that under PF_MEMALLOC, the fallback allocation attempt is unlikely to succeed and agreed to clarify this in version 2 of the patch.",
+          "sentiment": "needs_work",
+          "sentiment_signals": [
+            "acknowledged",
+            "agreed",
+            "acknowledged a concern",
+            "agreed to reword",
+            "acknowledged a limitation",
+            "agreed to improve"
+          ],
+          "has_inline_review": false,
+          "tags_given": [],
+          "analysis_source": "llm",
+          "raw_body": "Hello Shakeel! Thanks a lot for taking a look : -)\n\nOn Mon, Dec 14, 2026 at 10:03:48AM -0800, Shakeel Butt wrote:\n\n---\n\nActually for the VM tests, I do know know that there were actually no\nsuccesses. But this was under a very specific scenario so for the\nO(100k) production number I don't know how many times it succeeded.\nI'll make this clearer in the next version.\n\n---\n\nYes, I'm not adding a __GFP_NOWARN but we just skip the fallback under\nPF_MEMALLOC so the callers outside of reclaim still do warn when their\nallocation fails. I'll reword it so it's clearer in the next version!\n\n---\n\nReturning null here only means this free cluster can't be used. Then\ncluster_alloc_swap_entry() will move to a cluster that already has a\ntable.\n\nIn the worst case nothing else has a free slot and folio_alloc_swap()\nfails. I don't think we make the worst case much worse (in my VM testing\nthere were no additional successes on the retry, so it seems like we\nfail in the same conditions), but I'll make this clearer in v2.\n\nThanks Shakeel, have a great day!\nJoshua",
+          "reply_to": "Shakeel Butt",
+          "message_date": "2026-12-15",
+          "message_id": "20261215105121.500509-4-joshua.hahnjy@gmail.com",
+          "email": "joshua.hahnjy@gmail.com",
+          "is_maintainer": false
+        }
+      ],
+      "analysis_source": "llm-per-reviewer",
+      "patch_summary": "This patch prevents the Linux kernel from retrying swap table allocation when it fails in reclaim context. The original approach would attempt to allocate a swap table atomically, then fall back to a sleeping allocation if that failed. However, this fallback attempt is unlikely to succeed when reclaim is active because it has the same watermark as the atomic attempt and cannot reclaim pages. As a result, the patch skips the retry in reclaim context and puts the cluster back on the free list instead."
     }
   }
 }
