@@ -1,0 +1,73 @@
+{
+  "thread_id": "20261216034126.786115-1-jp.kobryn@linux.dev",
+  "subject": "[PATCH bpf-next v2 0/4] uprobes: Don't stall fork() when mmap_lock is busy",
+  "url": "https://lore.kernel.org/all/20261216034126.786115-1-jp.kobryn@linux.dev/",
+  "dates": {
+    "2026-12-16": {
+      "report_file": "2026-12-16_ollama_llama3.1-8b.html",
+      "developer": "JP Kobryn",
+      "reviews": [
+        {
+          "author": "bot+bpf-ci",
+          "summary": "The reviewer noted that the fork_inherit subtest may deadlock on kernels without the dup_mmap_sem fix, or rarely on fixed ones, due to a potential lock ordering issue.\n\nThe reviewer noted that the patch may cause a deadlock on older kernels or those where the commit 'uprobes: Replace dup_mmap_sem with per-file synchronization' has been reverted, as it introduces a new locking scenario where the parent's fork() and the detacher's poll() can block each other indefinitely. They suggested adding a check to ensure that fork_inherit also resumes fork() regardless of what the detach does.",
+          "sentiment": "needs_work",
+          "sentiment_signals": [
+            "deadlock",
+            "potential lock ordering issue",
+            "locking scenario"
+          ],
+          "has_inline_review": false,
+          "tags_given": [
+            "Reviewed-by"
+          ],
+          "analysis_source": "llm",
+          "raw_body": "TL;DR: Test issue: the fork_inherit subtest may deadlock, freezing fork()\nsystem-wide, on kernels without the dup_mmap_sem fix, and rarely on fixed\nones, instead of failing cleanly.\n\n---\n\nOn a kernel that does not have 2df4875c5ca8 (\"uprobes: Replace\ndup_mmap_sem with per-file synchronization\"), for example an older kernel\nor one with that commit reverted, can this subtest deadlock instead of\nfailing?\n\nThe parent's fork() runs dup_mm(), which takes percpu_down_read(&dup_mmap_sem)\nvia uprobe_start_dup_mmap().  Before the old dup_mm() reaches\nuprobe_end_dup_mmap(), dup_mmap() ends in dup_userfaultfd_complete(), which\nsleeps in userfaultfd_event_wait_completion() until the UFFD_EVENT_FORK\nmessage is read.\n\nOnly the detacher reads it, and it first calls bpf_link__destroy(link):\n\nbpf_link__destroy()\n  bpf_uprobe_multi_link_release()\n    uprobe_unregister_nosync()\n      register_for_each_vma()\n        percpu_down_write(&dup_mmap_sem)\n\nThat waits uninterruptibly for the parent's read hold, so the\nread(uffd, &msg, sizeof(msg)) that would resume fork() is never reached.\n\nThe pending writer also blocks every later fork() on the machine in\npercpu_down_read().  The test_progs watchdog sends SIGSEGV to the main\nthread on WD_KILL, but main() installs crash_handler for SIGSEGV, and the\nTASK_KILLABLE wait in userfaultfd_event_wait_completion() is not woken.\nThe run hangs until something sends SIGKILL to test_progs.\n\nThe same structure can also hang on a fixed kernel in an unlikely case.\nIf the detacher's poll() times out before the fork event is queued, its\nread() returns EAGAIN and it exits.  The parent's uffd keeps the context\nalive, so the later fork() waits forever.\n\nThe fork_not_blocked and attach_not_blocked subtests fail cleanly when the\nbehaviour is wrong.  Should fork_inherit also resume fork() regardless of\nwhat the detach does?  For example, the detacher could run\nbpf_link__destroy() in a thread and read the uffd message after a bounded\nwait, so that an unfixed kernel gives a failed assertion rather than a\nsystem-wide fork() freeze.\n\n\n---\nAI reviewed your patch. Please fix the bug or email reply why it's not a bug.\nSee: https://github.com/kernel-patches/vmtest/blob/master/ci/claude/README.md\n\nCI run summary: https://github.com/kernel-patches/bpf/actions/runs/49714871859",
+          "reply_to": "",
+          "message_date": "2026-12-16",
+          "message_id": "c1a3d948f48c2ec42be7d6660a154da9360b47d5ae63367659974878e086468a@mail.kernel.org",
+          "email": "bot+bpf-ci@kernel.org",
+          "is_maintainer": false
+        },
+        {
+          "author": "JP (CrowdStrike) (author)",
+          "summary": "Author acknowledged a concern about blocking the path for fork() and agreed to make adjustments in the next version.",
+          "sentiment": "needs_work",
+          "sentiment_signals": [
+            "acknowledged a concern",
+            "agreed to adjust"
+          ],
+          "has_inline_review": false,
+          "tags_given": [],
+          "analysis_source": "llm",
+          "raw_body": "Makes sense. I'll adjust so calling destroy can't block the path that\nallows fork() to be resumed.",
+          "reply_to": "bot+bpf-ci",
+          "message_date": "2026-12-16",
+          "message_id": "395d1d72-a90c-4719-ad31-7a3bd136e865@linux.dev",
+          "email": "jp.kobryn@linux.dev",
+          "is_maintainer": false
+        },
+        {
+          "author": "Alexei Starovoitov",
+          "summary": "Reviewer suggested that patches 1-3 should be sent through a different tree (tip) before being submitted to bpf-next, and that the selftest/bpf patch can be applied separately via bpf-next.",
+          "sentiment": "neutral",
+          "sentiment_signals": [
+            "no specific technical concern or suggestion"
+          ],
+          "has_inline_review": false,
+          "tags_given": [
+            "Reviewed-by"
+          ],
+          "analysis_source": "llm",
+          "raw_body": "Once you respin the patches 1-3 should probably go via tip tree.\nLater selftest/bpf can be applied via bpf-next.",
+          "reply_to": "JP (CrowdStrike)",
+          "message_date": "2026-12-16",
+          "message_id": "DNMI008AK7YW.1EILB8ME2WB5D@gmail.com",
+          "email": "alexei.starovoitov@gmail.com",
+          "is_maintainer": false
+        }
+      ],
+      "analysis_source": "llm-per-reviewer",
+      "patch_summary": "This patch addresses a performance issue in the uprobes (user-space probes) feature of the Linux kernel, where a busy mmap_lock can stall fork() operations system-wide. The patch removes the dup_mmap_sem semaphore and instead uses a per-file counter to detect when mappings are added too late for collection by register_for_each_vma(). This allows fork() to proceed without waiting for the semaphore, reducing latency. The patch also introduces an 'in_fork' flag on child mm's uprobes_state to handle cases where the breakpoint installation/removal is queued after the new mm has been set up."
+    }
+  }
+}
