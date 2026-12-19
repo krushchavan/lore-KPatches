@@ -9,6 +9,50 @@
       "reviews": [
         {
           "author": "Yosry Ahmed",
+          "summary": "Reviewer Yosry Ahmed noted that the check for zswap_shrinker_enabled is unnecessary because mem_cgroup_zswap_writeback_enabled() already covers the case where writeback is enabled, and suggested replacing it with a more comprehensive check of both conditions. Additionally, they questioned the use of zswap_pool_reached_full as a heuristic due to its transient nature.",
+          "sentiment": "needs_work",
+          "sentiment_signals": [
+            "requested changes",
+            "suggested improvements"
+          ],
+          "has_inline_review": true,
+          "tags_given": [
+            "Reviewed-by"
+          ],
+          "analysis_source": "llm",
+          "raw_body": "Both of these can be checked before holding the RCU lock, and we can\nuse guard(rcu)() to avoid the temp variable.\n\nBut why are we checking zswap_shrinker_enabled? The zswap shrinker\nwon't writeback folios in a memcg with writeback enabled, so why not\njust mem_cgroup_zswap_writeback_enabled()?\n\nIf the idea is that writeback being enabled on its own is not enough\nto make writeback likely, then we would want to check\nzswap_shrinker_enabled && mem_cgroup_zswap_writeback_enabled(), but I\nam not sure what's the intention here.\n\nzswap_pool_reached_full is transient, unlike the rest of the items we\ncheck here. It could be a sign that zswap is heavily used, and even if\nit goes below the limit it may hit it again soon, but it's all very\nhand wavy tbh.\n\nI am generally not a big fan of this heuristic, but IIUC this is just\ntemporary until vswap lands, so it's probably fine, as long as we come\nup with something reasonable and not too tailed for a specific\nsituation.",
+          "reply_to": "Usama Arif",
+          "message_date": "2026-12-17",
+          "message_id": "CAO9r8zOE0BgzA049Rq+QQibvxmyrhaRPqbd6U+1Ae4W2hH-uHw@mail.gmail.com",
+          "email": "yosry@kernel.org",
+          "is_maintainer": false
+        },
+        {
+          "author": "Usama Arif (author)",
+          "summary": "Author acknowledged that the swapoff path needs to drop the per-vswap spinlock before calling try_to_unmap(), agreed to restructure in next revision.\n\nThe author is addressing a concern that checking writeback alone would keep free-first almost everywhere, including on the host in the commit message. The author acknowledges this point and agrees to reorder the checks so that writeback is checked first.\n\nThe author addressed Yosry Ahmed's concern about zswap_store() rejecting folios when its usage is above the accept threshold, which causes swapout to go to the device and shrink_worker to write back stored entries at the same time. The author explained that this behavior is transient and only occurs until the next store rechecks the flag. They provided an example of a VM with a full pool where removing the check reduced extra requests by a third to a half.\n\nThe author acknowledges that the patch is a temporary fix to address memory usage regression caused by commit 2ec6ad932675, and agrees to revisit once vswap lands.",
+          "sentiment": "needs_work",
+          "sentiment_signals": [
+            "acknowledged a fix is needed",
+            "agreed to restructure",
+            "acknowledged a potential issue",
+            "agreed to make changes",
+            "clarification",
+            "example",
+            "acknowledges a problem",
+            "agrees to revisit"
+          ],
+          "has_inline_review": false,
+          "tags_given": [],
+          "analysis_source": "llm",
+          "raw_body": "Thanks! will do in next revision, the two flags will go in a local variable\nso they are read before the lock.\n\n---\n\nIt's the second. memory.zswap.writeback defaults to 1, so checking it\nalone would keep free-first almost everywhere, including on the host\nin the commit message, whose workload has writeback enabled but runs\nwith the zswap shrinker disabled, and writes nothing to the device.\n\nThe expression already is mem_cgroup_zswap_writeback_enabled() && (a\nway for the folio to reach the device): the shrinker writes it back,\nor zswap_store() rejects it because the pool is full or\nmemory.zswap.max is 0. The shrinker part comes from Alexandre's\nnumbers [1]: with the shrinker writing back most stored pages,\nnonfull-first cost his mysql test 3% of throughput under iocost.\n\nThe way I wrote it hides that, so I'll check writeback first:\n\n        shrinker_or_full = READ_ONCE(zswap_shrinker_enabled) ||\n                           READ_ONCE(zswap_pool_reached_full);\n\n        guard(rcu)();\n        memcg = folio_memcg(folio);\n        if (!mem_cgroup_zswap_writeback_enabled(memcg))\n                return false;\n\n        return shrinker_or_full || !mem_cgroup_zswap_enabled(memcg);\n\n---\n\nIt's transient, but while it's set zswap_store() rejects every folio\nuntil usage drops to the accept threshold, so those folios go to the\ndevice at swapout, and shrink_worker writes back stored entries at the\nsame time. The flag can stay set after usage drops, but only until the\nnext store rechecks it. In a VM with the pool always full, a cgroup\nwriting 192M to swap needed 244 write requests with free-first and\n19,623 without this check. With a small pool that fills and drains,\nthe check removed a third to a half of the extra requests.\n\n---\n\nYes, it's meant to hold until vswap. Once that lands, we won't need\nthis. \n\nUntil then, hosts that only use zswap regress memory usage as soon as\nthey pick up 2ec6ad932675, for e.g. upgrading to 7.4 will result in\nincreased memory usage of ~180M without this patch within 2 hours\nof running one of Meta's big workloads.\n\n[1] https://lore.kernel.org/all/CAEmasaXtmnpxcP8aWRfrYQ-L1oX=ubD=AbVDtKYCWRXCek-Y6A@mail.gmail.com/",
+          "reply_to": "Yosry Ahmed",
+          "message_date": "2026-12-17",
+          "message_id": "e897bb93-3cdd-44a3-b4b5-a9be122b47e0@linux.dev",
+          "email": "usama.arif@linux.dev",
+          "is_maintainer": false
+        },
+        {
+          "author": "Yosry Ahmed",
           "summary": "Reviewer Yosry Ahmed noted that the patch's logic to prefer nonfull clusters when zswap is enabled may be problematic if writeback is also enabled, as it could lead to a lock ordering violation due to acquiring the per-vswap spinlock while holding the folio lock.\n\nReviewer Yosry Ahmed noted that the zswap shrinker might be too aggressive and expressed disagreement with its current behavior.\n\nThe reviewer questioned whether checking the zswap pool limit is necessary, suggesting that only checking the shrinker would be sufficient.\n\nReviewer Yosry Ahmed suggested reverting the original commit (2ec6ad932675) instead of applying the patch, but noted that this would require reverting another related commit (9a42aed48421) as well due to a potential regression.",
           "sentiment": "needs_work",
           "sentiment_signals": [
@@ -37,6 +81,35 @@
       ],
       "analysis_source": "llm-per-reviewer",
       "patch_summary": "This patch modifies the swap cluster allocation policy when zswap is enabled. It prefers non-full clusters over free ones, which reduces metadata growth on the device and prevents it from being populated entirely by long-lived entries. This change applies to folios that are unlikely to write to the device, such as those behind zswap with writeback disabled or a full pool. The policy is evaluated once per allocation attempt to account for runtime changes in zswap's state and cgroup settings."
+    },
+    "2026-12-18": {
+      "report_file": "2026-12-18_ollama_llama3.1-8b.html",
+      "developer": "Usama Arif",
+      "reviews": [
+        {
+          "author": "Yosry Ahmed",
+          "summary": "Reviewer Yosry Ahmed expressed agreement with the patch and suggested keeping a specific check, citing the need for data to support its inclusion.\n\nReviewer Yosry Ahmed expressed curiosity about the timing of a specific issue, asking when the swap table rework began or if new workloads caused the problem.",
+          "sentiment": "neutral",
+          "sentiment_signals": [
+            "NEEDS_WORK",
+            "curiosity",
+            "lack of objection"
+          ],
+          "has_inline_review": false,
+          "tags_given": [
+            "Reviewed-by"
+          ],
+          "analysis_source": "llm",
+          "raw_body": "Yeah let's keep it if we have data to back it up. I thought you just\nincluded that check for completeness.\n\n---\n\nYeah, it seems like we are stuck between a rock and a hard place, and\nthe heuristic is probably the easiest way out of it. So I am not\nobjecting to that.\n\nI am curious though, when did all of this start? The swap table\nrework? Or were we always doing something similar and it's just that\nnew workloads started hitting that problem?",
+          "reply_to": "Usama Arif",
+          "message_date": "2026-12-18",
+          "message_id": "CAO9r8zP6ibRdzndW5HFm+i48Jekskh8rcQ1aDMG+J9bqQXTNRw@mail.gmail.com",
+          "email": "yosry@kernel.org",
+          "is_maintainer": false
+        }
+      ],
+      "analysis_source": "llm-per-reviewer",
+      "patch_summary": "This patch modifies the behavior of zswap when enabled, preferring to write to non-full clusters instead of full ones. This change is motivated by a small but significant number of hosts that experience high swap write rates while their pool is full, which can lead to performance issues. The patch preserves existing behavior for synchronous devices and ensures that zswap continues to function correctly even if the shrinker is disabled."
     }
   }
 }
