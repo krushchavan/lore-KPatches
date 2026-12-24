@@ -2,7 +2,7 @@
   "date": "2026-12-23",
   "report_file": "2026-12-23_ollama_llama3.1-8b.html",
   "status": "in_progress",
-  "last_updated": "2026-12-24 07:04 UTC",
+  "last_updated": "2026-12-24 07:08 UTC",
   "llm_backends": [
     [
       "ollama",
@@ -552,6 +552,323 @@
         }
       ],
       "patches_reviewed": [],
+      "patches_acked": [],
+      "discussions_posted": [],
+      "errors": []
+    },
+    {
+      "name": "Usama Arif",
+      "primary_email": "usama.arif@linux.dev",
+      "patches_submitted": [
+        {
+          "activity_type": "patch_submitted",
+          "subject": "[PATCH v3] mm, swap: prefer nonfull clusters when zswap is enabled",
+          "message_id": "20261217141511.3973653-1-usama.arif@linux.dev",
+          "url": "https://lore.kernel.org/all/20261217141511.3973653-1-usama.arif@linux.dev/",
+          "date": "2026-12-17T14:15:18Z",
+          "in_reply_to": null,
+          "ack_type": null,
+          "is_ongoing": true,
+          "submitted_date": "2026-12-17",
+          "patch_version": 3,
+          "series_patch_count": 1,
+          "version_history": [
+            {
+              "version": 3,
+              "message_id": "20261217141511.3973653-1-usama.arif@linux.dev",
+              "url": "https://lore.kernel.org/all/20261217141511.3973653-1-usama.arif@linux.dev/",
+              "subject": "[PATCH v3] mm, swap: prefer nonfull clusters when zswap is enabled",
+              "date": "2026-12-17T14:15:18Z"
+            }
+          ],
+          "series_items": [],
+          "patch_summary": "This patch modifies the swap cluster allocation policy when zswap is enabled. It prefers non-full clusters over free ones, which reduces metadata growth on the device and prevents it from being populated entirely by long-lived entries. This change applies to folios that are unlikely to write to the device, such as those behind zswap with writeback disabled or a full pool. The policy is evaluated once per allocation attempt to account for runtime changes in zswap's state and cgroup settings.",
+          "analysis_source": "llm-per-reviewer",
+          "review_comments": [
+            {
+              "author": "Yosry Ahmed",
+              "summary": "Reviewer Yosry Ahmed noted that the check for zswap_shrinker_enabled is unnecessary because mem_cgroup_zswap_writeback_enabled() already covers the case where writeback is enabled, and suggested replacing it with a more comprehensive check of both conditions. Additionally, they questioned the use of zswap_pool_reached_full as a heuristic due to its transient nature.",
+              "sentiment": "NEEDS_WORK",
+              "sentiment_signals": [
+                "requested changes",
+                "suggested improvements"
+              ],
+              "has_inline_review": true,
+              "tags_given": [
+                "Reviewed-by"
+              ],
+              "raw_body": "Both of these can be checked before holding the RCU lock, and we can\nuse guard(rcu)() to avoid the temp variable.\n\nBut why are we checking zswap_shrinker_enabled? The zswap shrinker\nwon't writeback folios in a memcg with writeback enabled, so why not\njust mem_cgroup_zswap_writeback_enabled()?\n\nIf the idea is that writeback being enabled on its own is not enough\nto make writeback likely, then we would want to check\nzswap_shrinker_enabled && mem_cgroup_zswap_writeback_enabled(), but I\nam not sure what's the intention here.\n\nzswap_pool_reached_full is transient, unlike the rest of the items we\ncheck here. It could be a sign that zswap is heavily used, and even if\nit goes below the limit it may hit it again soon, but it's all very\nhand wavy tbh.\n\nI am generally not a big fan of this heuristic, but IIUC this is just\ntemporary until vswap lands, so it's probably fine, as long as we come\nup with something reasonable and not too tailed for a specific\nsituation.",
+              "reply_to": "Usama Arif",
+              "message_date": "2026-12-17",
+              "message_id": "CAO9r8zOE0BgzA049Rq+QQibvxmyrhaRPqbd6U+1Ae4W2hH-uHw@mail.gmail.com",
+              "analysis_source": "llm",
+              "email": "yosry@kernel.org"
+            },
+            {
+              "author": "Usama Arif (author)",
+              "summary": "Author acknowledged that the swapoff path needs to drop the per-vswap spinlock before calling try_to_unmap(), agreed to restructure in next revision.\n\nThe author is addressing a concern that checking writeback alone would keep free-first almost everywhere, including on the host in the commit message. The author acknowledges this point and agrees to reorder the checks so that writeback is checked first.\n\nThe author addressed Yosry Ahmed's concern about zswap_store() rejecting folios when its usage is above the accept threshold, which causes swapout to go to the device and shrink_worker to write back stored entries at the same time. The author explained that this behavior is transient and only occurs until the next store rechecks the flag. They provided an example of a VM with a full pool where removing the check reduced extra requests by a third to a half.\n\nThe author acknowledges that the patch is a temporary fix to address memory usage regression caused by commit 2ec6ad932675, and agrees to revisit once vswap lands.",
+              "sentiment": "NEEDS_WORK",
+              "sentiment_signals": [
+                "acknowledged a fix is needed",
+                "agreed to restructure",
+                "acknowledged a potential issue",
+                "agreed to make changes",
+                "clarification",
+                "example",
+                "acknowledges a problem",
+                "agrees to revisit"
+              ],
+              "has_inline_review": false,
+              "tags_given": [],
+              "raw_body": "Thanks! will do in next revision, the two flags will go in a local variable\nso they are read before the lock.\n\n---\n\nIt's the second. memory.zswap.writeback defaults to 1, so checking it\nalone would keep free-first almost everywhere, including on the host\nin the commit message, whose workload has writeback enabled but runs\nwith the zswap shrinker disabled, and writes nothing to the device.\n\nThe expression already is mem_cgroup_zswap_writeback_enabled() && (a\nway for the folio to reach the device): the shrinker writes it back,\nor zswap_store() rejects it because the pool is full or\nmemory.zswap.max is 0. The shrinker part comes from Alexandre's\nnumbers [1]: with the shrinker writing back most stored pages,\nnonfull-first cost his mysql test 3% of throughput under iocost.\n\nThe way I wrote it hides that, so I'll check writeback first:\n\n        shrinker_or_full = READ_ONCE(zswap_shrinker_enabled) ||\n                           READ_ONCE(zswap_pool_reached_full);\n\n        guard(rcu)();\n        memcg = folio_memcg(folio);\n        if (!mem_cgroup_zswap_writeback_enabled(memcg))\n                return false;\n\n        return shrinker_or_full || !mem_cgroup_zswap_enabled(memcg);\n\n---\n\nIt's transient, but while it's set zswap_store() rejects every folio\nuntil usage drops to the accept threshold, so those folios go to the\ndevice at swapout, and shrink_worker writes back stored entries at the\nsame time. The flag can stay set after usage drops, but only until the\nnext store rechecks it. In a VM with the pool always full, a cgroup\nwriting 192M to swap needed 244 write requests with free-first and\n19,623 without this check. With a small pool that fills and drains,\nthe check removed a third to a half of the extra requests.\n\n---\n\nYes, it's meant to hold until vswap. Once that lands, we won't need\nthis. \n\nUntil then, hosts that only use zswap regress memory usage as soon as\nthey pick up 2ec6ad932675, for e.g. upgrading to 7.4 will result in\nincreased memory usage of ~180M without this patch within 2 hours\nof running one of Meta's big workloads.\n\n[1] https://lore.kernel.org/all/CAEmasaXtmnpxcP8aWRfrYQ-L1oX=ubD=AbVDtKYCWRXCek-Y6A@mail.gmail.com/",
+              "reply_to": "Yosry Ahmed",
+              "message_date": "2026-12-17",
+              "message_id": "e897bb93-3cdd-44a3-b4b5-a9be122b47e0@linux.dev",
+              "analysis_source": "llm",
+              "email": "usama.arif@linux.dev"
+            },
+            {
+              "author": "Yosry Ahmed",
+              "summary": "Reviewer Yosry Ahmed noted that the patch's logic to prefer nonfull clusters when zswap is enabled may be problematic if writeback is also enabled, as it could lead to a lock ordering violation due to acquiring the per-vswap spinlock while holding the folio lock.\n\nReviewer Yosry Ahmed noted that the zswap shrinker might be too aggressive and expressed disagreement with its current behavior.\n\nThe reviewer questioned whether checking the zswap pool limit is necessary, suggesting that only checking the shrinker would be sufficient.\n\nReviewer Yosry Ahmed suggested reverting the original commit (2ec6ad932675) instead of applying the patch, but noted that this would require reverting another related commit (9a42aed48421) as well due to a potential regression.",
+              "sentiment": "NEEDS_WORK",
+              "sentiment_signals": [
+                "lock ordering issue",
+                "RCU lock",
+                "aggressive",
+                "disagreement",
+                "questioning necessity",
+                "suggesting alternative",
+                "revert",
+                "regression"
+              ],
+              "has_inline_review": true,
+              "tags_given": [
+                "Reviewed-by",
+                "Acked-by"
+              ],
+              "raw_body": "I didn't realize you were combining this with writeback being enabled,\nI don't think we should move them before the RCU lock in this case.\n\n---\n\nAck, sorry I misread it. On a separate note, I think the shrinker\nmight be too aggressive.\n\n---\n\nBut do we often hit the pool limit in practice? I wonder if we should\njust only check the shrinker.\n\n---\n\nI was gonna say let's revert 2ec6ad932675 instead, but apparently that\nfixes a regression from 9a42aed48421, so we'd need to revert both. Not\nsure how people would feel about that.",
+              "reply_to": "Usama Arif",
+              "message_date": "2026-12-17",
+              "message_id": "CAO9r8zMa_GvsSAN=3_4RNt_FAnDLAbmYiAEkmf-Z2FnNj-XwCQ@mail.gmail.com",
+              "analysis_source": "llm",
+              "email": "yosry@kernel.org"
+            },
+            {
+              "author": "Alexandre Ghiti",
+              "summary": "Reviewer Alexandre Ghiti pointed out that the patch should keep free-first while the zswap shrinker is enabled, as most stored pages may then be written back to the device.\n\nReviewer Alexandre Ghiti noted that reverting both patches (2ec6ad932675 and 9a42aed48421) would not help Usama, as any swap device used the free-first allocation scheme before 9a42aed48421. Additionally, reverting only 2ec6ad932675 would bring back nonfull-first on every device, which combined with another patch (3cedb745d354), would restore a regression observed on NVMe devices.",
+              "sentiment": "NEEDS_WORK",
+              "sentiment_signals": [
+                "requested changes",
+                "reverting patches may not solve the issue",
+                "regression restored"
+              ],
+              "has_inline_review": false,
+              "tags_given": [
+                "Reviewed-by"
+              ],
+              "raw_body": "Hi Yosry,\n\nOn Thu, Dec 17, 2026 at 9:49 PM Yosry Ahmed <yosry@kernel.org> wrote:\n\n---\n\nBefore 9a42aed48421, any swap device used the free-first allocation\nscheme, so reverting both would not help Usama.\n\n And reverting 2ec6ad932675 alone would bring back nonfull-first on\nevery device which, combined with 3cedb745d354 (freeing the slot on\nexclusive write faults), would restore the regression I observed on\nNVMe devices.\n\nThanks,\n\nAlex",
+              "reply_to": "Yosry Ahmed",
+              "message_date": "2026-12-18",
+              "message_id": "CAEmasaUoiW-s24+pJsXqLsN+P=tWkk8rFPKO7rkVPXuo2fntWw@mail.gmail.com",
+              "analysis_source": "llm",
+              "email": "alexghiti@meta.com"
+            },
+            {
+              "author": "Usama Arif (author)",
+              "summary": "The author is addressing a concern that the patch may not handle all cases of zswap hosts hitting pool full conditions, and they are willing to keep the current check but can drop it if strongly advised.\n\nAuthor acknowledged Alexandre's concern about reverting both patches and explained that zswap needs nonfull-first policy for folios it keeps, while devices remain free-first for those it writes to.",
+              "sentiment": "NEUTRAL",
+              "sentiment_signals": [
+                "willingness to reconsider",
+                "acknowledgment of potential issue",
+                "acknowledged a specific concern",
+                "provided explanation"
+              ],
+              "has_inline_review": false,
+              "tags_given": [],
+              "raw_body": "Not often: on a given day about 0.4% of our zswap hosts hit it. But\nthe ones that do usually hit it thousands of times a day, across a mix\nof workloads, and about half of their device swap writes happen while\nthe pool is full. They run with the shrinker off, so a shrinker-only\ncheck would put those writes in nonfull clusters, which is what\n2ec6ad932675 avoids. That's the 244 vs 19,623 write requests case from\nmy last mail, so I'd rather keep it, but I can drop it if you feel\nstrongly.\n\n---\n\nYes, as Alex said, reverting both wouldn't help zswap: before 9a42aed48421\nevery device was free-first, which is what 2ec6ad932675 gives non-synchronous\ndevices now, and it would bring back the zram mTHP swapout fallbacks\nthat 9a42aed48421 reduced. Reverting only 2ec6ad932675 brings back\nAlexandre's regression for disk swap. zswap needs nonfull-first for\nthe folios it keeps, on a device that stays free-first for the ones it\nwrites.",
+              "reply_to": "Yosry Ahmed",
+              "message_date": "2026-12-18",
+              "message_id": "e5cf78c9-35df-431a-82e4-bc06340d153e@linux.dev",
+              "analysis_source": "llm",
+              "email": "usama.arif@linux.dev"
+            },
+            {
+              "author": "Yosry Ahmed",
+              "summary": "Reviewer Yosry Ahmed expressed skepticism about the patch, suggesting that the free-first policy should only be kept if there is data to support it, and questioned the motivation behind including a specific check.\n\nReviewer Yosry Ahmed asked when the issue of metadata growth due to zswap started, inquiring if it was a new problem or an existing one that has only recently been hit by new workloads.",
+              "sentiment": "NEUTRAL",
+              "sentiment_signals": [
+                "skepticism",
+                "questioning",
+                "curiosity",
+                "inquiry"
+              ],
+              "has_inline_review": false,
+              "tags_given": [],
+              "raw_body": "Yeah let's keep it if we have data to back it up. I thought you just\nincluded that check for completeness.\n\n---\n\nYeah, it seems like we are stuck between a rock and a hard place, and\nthe heuristic is probably the easiest way out of it. So I am not\nobjecting to that.\n\nI am curious though, when did all of this start? The swap table\nrework? Or were we always doing something similar and it's just that\nnew workloads started hitting that problem?",
+              "reply_to": "Usama Arif",
+              "message_date": "2026-12-18",
+              "message_id": "CAO9r8zP6ibRdzndW5HFm+i48Jekskh8rcQ1aDMG+J9bqQXTNRw@mail.gmail.com",
+              "analysis_source": "llm",
+              "email": "yosry@kernel.org"
+            },
+            {
+              "author": "Usama Arif (author)",
+              "summary": "The author is addressing a concern about memory usage when using zswap, specifically that the swap table rework introduced by 9a42aed48421 made allocation nonfull-first, and free-first and per-cluster tables didn't meet until 2ec6ad932675. The author explains that spreading slots costs memory due to the need for additional swap and memcg tables.",
+              "sentiment": "NEUTRAL",
+              "sentiment_signals": [
+                "clarification",
+                "explanation"
+              ],
+              "has_inline_review": false,
+              "tags_given": [],
+              "raw_body": "The swap table rework. Before 6.18, swap_map and the swap cgroup array\nwere allocated for the whole device at swapon, so slot placement\ndidn't matter. Now the tables are per cluster and freed only when the\ncluster is empty, so spreading slots costs memory: a fully populated\n256G swapfile needs 640M of tables, against 192M for the old arrays.\n\n9a42aed48421 made allocation nonfull-first in the same release, so\nfree-first and per-cluster tables didn't meet until 2ec6ad932675.",
+              "reply_to": "Yosry Ahmed",
+              "message_date": "2026-12-22",
+              "message_id": "347652fc-1c80-46a3-b9b3-06e98a2bd865@linux.dev",
+              "analysis_source": "llm",
+              "email": "usama.arif@linux.dev"
+            },
+            {
+              "author": "Kairui Song",
+              "summary": "Reviewer Kairui Song suggested that if the metadata size is reduced to ~1 byte per slot, the issue would be resolved, but currently prefers a smarter swap_prefer_free_cluster approach and suggests simplifying it later.",
+              "sentiment": "NEUTRAL",
+              "sentiment_signals": [
+                "NEEDS_WORK",
+                "POSITIVE"
+              ],
+              "has_inline_review": false,
+              "tags_given": [
+                "Reviewed-by"
+              ],
+              "raw_body": "Hmm so if we shrink the metadata down to ~1 byte per slot then we are\nalso good? I have a series for that (discussed about that many\ntimes... plus the recent objcg_map) but considering the load of\nongoing works in swap I deferred that swap table shrinking series on\npropose to avoid more conflict, and pushed on other parts first.\n\nBut anyway, having a smarter swap_prefer_free_cluster looks good to me\nat the moment, we can always simplify it later.",
+              "reply_to": "Usama Arif",
+              "message_date": "2026-12-23",
+              "message_id": "CAMgjq7CBsA5U7tvnpNHwa+FAjiDTQY7mtuigACsgdKW9wPzoag@mail.gmail.com",
+              "analysis_source": "llm",
+              "email": "ryncsn@gmail.com"
+            },
+            {
+              "author": "Nhat Pham",
+              "summary": "Reviewer Nhat Pham noted that before the swap table rework, both allocation strategies had a full metadata cost, and after the rework, the new strategy is beneficial.\n\nReviewer Nhat Pham suggested that the patch's goal of reducing metadata overhead is a good one, but implied that there may be other more important uses for saved resources.\n\nReviewer Nhat Pham agrees that the patch is small and works as expected, and suggests landing it immediately.",
+              "sentiment": "NEUTRAL",
+              "sentiment_signals": [
+                "no clear signal",
+                "hint hint",
+                "agreement",
+                "enthusiasm"
+              ],
+              "has_inline_review": false,
+              "tags_given": [
+                "Reviewed-by"
+              ],
+              "raw_body": "Just to be clear, before swap table rework, it's *always bad*, i.e\neither way we're paying the full metadata cost, which is statically\nallocated.\n\nAfter the swap table rework, we get to be smart with the allocation strategy :)\n\n---\n\nAlways good to reduce metadata overhead (to save it for something else\n*hint hint*).\n\n---\n\nBut yeah I agree. I think this patch is small, works out of the box,\nand is backportable. This will unblock real deployments.\n\nLet's just land this now? :)",
+              "reply_to": "Kairui Song",
+              "message_date": "2026-12-23",
+              "message_id": "CAKEwX=PhUvwHYv0_Zhy5GWoSgPmKK7cHgTGbYsvHKQFV6NGw7Q@mail.gmail.com",
+              "analysis_source": "llm",
+              "email": "nphamcs@gmail.com"
+            },
+            {
+              "author": "Nhat Pham",
+              "summary": "Reviewer noted that the function's documentation makes its intention clear, and thus does not strongly object to the proposed rearrangement of predicates.\n\nReviewer Nhat Pham expressed concern that the patch's assumption about zswap batching benefits may be overly optimistic and potentially lead to issues if refaults occur, but considers it minor",
+              "sentiment": "NEEDS_WORK",
+              "sentiment_signals": [
+                "no strong objection",
+                "LGTM",
+                "concern",
+                "potential issue"
+              ],
+              "has_inline_review": false,
+              "tags_given": [
+                "Reviewed-by"
+              ],
+              "raw_body": "I don't feel too strongly about your proposed rearrangement of these\npredicates, as I feel the function's documentation makes the intention\nplenty clear. But either way LGTM, so feel free to add this tag in the\nnext version:\n\nReviewed-by: Nhat Pham <nphamcs@gmail.com>\n\n---\n\nThe only thing I'm wondering is zswap_shrinker_enabled. Yes, I\nunderstand theoretically we're getting some batching benefits at\nwriteback time if we do free-first for these zswap pages, but seems\nlike we're just praying refaults will not punch holes...\n\nAnyway, seems rather minor. Vswap will fix this all :)",
+              "reply_to": "Usama Arif",
+              "message_date": "2026-12-23",
+              "message_id": "CAKEwX=M+czr9p_v9wmfiU8qpEJfTsNFx_N8-K=3e0QE0rPpp3Q@mail.gmail.com",
+              "analysis_source": "llm",
+              "email": "nphamcs@gmail.com"
+            },
+            {
+              "author": "Usama Arif (author)",
+              "summary": "The author is addressing concerns about the extra metadata growth due to preferring free clusters when zswap is enabled. They acknowledge that their patch would take care of most of this issue, specifically reducing swap and memcg tables by ~100M and xarray nodes by ~80M.",
+              "sentiment": "POSITIVE",
+              "sentiment_signals": [
+                "acknowledged a problem",
+                "provided specific numbers"
+              ],
+              "has_inline_review": false,
+              "tags_given": [],
+              "raw_body": "It would take care of most of it. In the 2-hour replay from the commit\nmessage, free-first's extra ~180M was ~100M of swap and memcg tables\nand up to ~80M of zswap xarray nodes. At ~1 byte per slot the table\npart would drop to ~10M, but the xarray still needs a node for every\n64-slot range with an entry, so spreading would keep costing zswap\nuntil vswap.",
+              "reply_to": "Kairui Song",
+              "message_date": "2026-12-23",
+              "message_id": "2660ea7a-0f40-439e-bf38-14db34dbfb42@linux.dev",
+              "analysis_source": "llm",
+              "email": "usama.arif@linux.dev"
+            },
+            {
+              "author": "Usama Arif",
+              "summary": "Reviewer agreed with the patch, stating it is small, works out of the box, and is backportable, and suggested sending a v4 with additional changes.",
+              "sentiment": "NEUTRAL",
+              "sentiment_signals": [
+                "agreement",
+                "request for further work"
+              ],
+              "has_inline_review": false,
+              "tags_given": [
+                "Reviewed-by"
+              ],
+              "raw_body": "Thanks! I will send v4 with Yosrys' guard(rcu) recommendation in the new\nyear and hopefully that will be good!",
+              "reply_to": "Nhat Pham",
+              "message_date": "2026-12-23",
+              "message_id": "376a6105-9d36-4041-81fb-649b1951e5b0@linux.dev",
+              "analysis_source": "llm",
+              "email": "usama.arif@linux.dev"
+            }
+          ],
+          "list_id": "linux-kernel@vger.kernel.org"
+        }
+      ],
+      "patches_reviewed": [
+        {
+          "activity_type": "patch_reviewed",
+          "subject": "Re: [PATCH v3] mm, swap: prefer nonfull clusters when zswap is enabled",
+          "message_id": "376a6105-9d36-4041-81fb-649b1951e5b0@linux.dev",
+          "url": "https://lore.kernel.org/all/376a6105-9d36-4041-81fb-649b1951e5b0@linux.dev/",
+          "date": "2026-12-23T12:24:49Z",
+          "in_reply_to": null,
+          "ack_type": null,
+          "is_ongoing": false,
+          "submitted_date": null,
+          "patch_version": 1,
+          "series_patch_count": null,
+          "version_history": [],
+          "series_items": [],
+          "patch_summary": "",
+          "analysis_source": "llm",
+          "review_comments": [],
+          "list_id": "linux-kernel@vger.kernel.org"
+        },
+        {
+          "activity_type": "patch_reviewed",
+          "subject": "Re: [PATCH v3] mm, swap: prefer nonfull clusters when zswap is enabled",
+          "message_id": "2660ea7a-0f40-439e-bf38-14db34dbfb42@linux.dev",
+          "url": "https://lore.kernel.org/all/2660ea7a-0f40-439e-bf38-14db34dbfb42@linux.dev/",
+          "date": "2026-12-23T12:20:05Z",
+          "in_reply_to": null,
+          "ack_type": null,
+          "is_ongoing": false,
+          "submitted_date": null,
+          "patch_version": 1,
+          "series_patch_count": null,
+          "version_history": [],
+          "series_items": [],
+          "patch_summary": "",
+          "analysis_source": "llm",
+          "review_comments": [],
+          "list_id": "linux-kernel@vger.kernel.org"
+        }
+      ],
       "patches_acked": [],
       "discussions_posted": [],
       "errors": []
